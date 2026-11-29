@@ -36,21 +36,6 @@ function createGoogleModel(
 	});
 }
 
-function createCloudCodeAssistModel(id = "gemini-3.5-flash"): Model<"google-gemini-cli"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "google-gemini-cli",
-		provider: "google-gemini-cli",
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200000,
-		maxTokens: 8192,
-	});
-}
-
 function contextWithToolResult(toolName = "stale_tool_name"): Context {
 	return {
 		messages: [
@@ -93,10 +78,7 @@ function contextWithToolResult(toolName = "stale_tool_name"): Context {
 	};
 }
 
-function functionCallAndResponse(
-	model: Model<"google-generative-ai" | "google-vertex" | "google-gemini-cli">,
-	context: Context,
-) {
+function functionCallAndResponse(model: Model<"google-generative-ai" | "google-vertex">, context: Context) {
 	const contents = convertMessages(model, context);
 	const functionCall = contents.find(c => c.role === "model")?.parts?.find(part => part.functionCall)?.functionCall;
 	const functionResponse = contents
@@ -149,18 +131,6 @@ describe("Google GenerateContent function response matching", () => {
 			},
 		]);
 	});
-
-	it("keeps Claude call IDs on the Cloud Code Assist host", () => {
-		const model = createCloudCodeAssistModel("claude-sonnet-4-5");
-		const { functionCall, functionResponse } = functionCallAndResponse(
-			model,
-			contextWithToolResult("actual_tool_name"),
-		);
-
-		expect(functionCall?.id).toBe("call_12345_abc");
-		expect(functionResponse?.id).toBe("call_12345_abc");
-		expect(functionResponse?.name).toBe(functionCall?.name);
-	});
 });
 
 describe("Google GenerateContent parallel function response order", () => {
@@ -204,7 +174,6 @@ describe("Google GenerateContent parallel function response order", () => {
 	it.each([
 		{ route: "Gemini API, Gemini 2.5", model: createGoogleModel("gemini-2.5-flash") },
 		{ route: "Vertex", model: createGoogleModel("gemini-3.5-flash", "google-vertex") },
-		{ route: "Gemini CLI", model: createCloudCodeAssistModel("google-gemini-cli") },
 		{ route: "Gemini API, Gemini 3.5", model: createGoogleModel("gemini-3.5-flash") },
 	])("sends same-name results in call order: $route", ({ model }) => {
 		const contents = convertMessages(model, contextWithResultsStoredOutOfOrder());

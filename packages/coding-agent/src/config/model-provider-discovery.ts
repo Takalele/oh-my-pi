@@ -20,6 +20,23 @@ for (const providerId of [
 	STARTUP_MODEL_CACHE_PROVIDER_IDS_RECORD[providerId] = true;
 }
 
+export function extractGoogleOAuthToken(value: string | undefined): string | undefined {
+	if (!isAuthenticated(value)) return undefined;
+	try {
+		const parsed = JSON.parse(value) as { token?: unknown };
+		if (Object.hasOwn(parsed, "token")) {
+			if (typeof parsed.token !== "string") {
+				return undefined;
+			}
+			const token = parsed.token.trim();
+			return token.length > 0 ? token : undefined;
+		}
+	} catch {
+		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
+	}
+	return value;
+}
+
 export const STARTUP_MODEL_CACHE_PROVIDER_IDS: readonly string[] = Object.keys(STARTUP_MODEL_CACHE_PROVIDER_IDS_RECORD);
 
 // Keyless-mode markers: each api-key login's KDL `empty-fallback` (e.g.
@@ -89,28 +106,22 @@ export interface ProviderDiscoveryState {
 	models: string[];
 	error?: string;
 }
-export function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
+
+export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
+	const providerEntry = authStorage.credentials.all()[provider];
+	if (!providerEntry) {
+		return [];
 	}
-	return value;
+	const entries = Array.isArray(providerEntry) ? providerEntry : [providerEntry];
+	return entries.filter((entry): entry is OAuthCredential => entry.type === "oauth");
 }
 
 /**
  * Pull the GCP project id out of a Google structured discovery key
- * (`{ token, projectId, ... }` or `{ token, project_id, ... }`). Runtime/config API-key overrides and
- * refreshed OAuth credentials carry the project inline; raw bare tokens do
- * not. Returns `undefined` when the value is not structured or omits the id.
+ * (`{ token, projectId, ... }` or `{ token, project_id, ... }`). Runtime/config
+ * API-key overrides and refreshed OAuth credentials carry the project inline;
+ * raw bare tokens do not. Returns `undefined` when the value is not structured
+ * or omits the id.
  */
 export function extractGoogleOAuthProjectId(value: string | undefined): string | undefined {
 	if (!isAuthenticated(value)) return undefined;
@@ -127,21 +138,12 @@ export function extractGoogleOAuthProjectId(value: string | undefined): string |
 	return undefined;
 }
 
-export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
-	const providerEntry = authStorage.credentials.all()[provider];
-	if (!providerEntry) {
-		return [];
-	}
-	const entries = Array.isArray(providerEntry) ? providerEntry : [providerEntry];
-	return entries.filter((entry): entry is OAuthCredential => entry.type === "oauth");
-}
-
 /** One account resolved for discovery; `apiKey` is the key the provider's transport sends for it. */
 export type OAuthDiscoveryAccount = OAuthAccess & { apiKey: string };
 
 /**
  * Resolve every stored OAuth account of an account-scoped discovery provider
- * (Codex `/models`, Gemini CLI `fetchAvailableModels`, Kiro
+ * (Codex `/models`, Kiro
  * `ListAvailableModels`), refreshing each credential exactly once. Discovery
  * must fetch per account and union the results; resolving a single access
  * token hid models available only through a sibling account (#6265, #14924).

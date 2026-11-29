@@ -22,7 +22,7 @@ import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare"
 import { getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { concreteThinkingLevel, toReasoningEffort } from "../../../thinking/levels";
-import { fetchWithRetry, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, USER_AGENT, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import type { ModelRegistry } from "../../../config/model-registry";
@@ -108,15 +108,6 @@ interface GeminiAuthSeed {
 	projectId: string;
 }
 
-interface GeminiSearchResult {
-	answer: string;
-	sources: SearchSource[];
-	citations: SearchCitation[];
-	searchQueries: string[];
-	model: string;
-	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
-}
-
 /** Resolve the selected Gemini provider's OAuth access and required project identity. */
 export async function findGeminiAuth(
 	authStorage: AuthStorage,
@@ -129,7 +120,16 @@ export async function findGeminiAuth(
 	return { provider, access, projectId: access.projectId };
 }
 
-/** Cloud Code Assist API response types */
+interface GeminiSearchResult {
+	answer: string;
+	sources: SearchSource[];
+	citations: SearchCitation[];
+	searchQueries: string[];
+	model: string;
+	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+}
+
+/** Gemini API response types */
 interface GeminiGroundingChunk {
 	web?: {
 		uri?: string;
@@ -170,10 +170,6 @@ interface GeminiModelResponse {
 	modelVersion?: string;
 }
 
-interface CloudCodeResponseChunk {
-	response?: GeminiModelResponse;
-}
-
 async function parseGeminiSearchStream(
 	body: ReadableStream<Uint8Array>,
 	fallbackModel: string,
@@ -205,14 +201,13 @@ async function parseGeminiSearchStream(
 				const jsonStr = line.slice(5).trim();
 				if (!jsonStr) continue;
 
-				let chunk: CloudCodeResponseChunk & GeminiModelResponse;
+				let responseData: GeminiModelResponse;
 				try {
-					chunk = JSON.parse(jsonStr) as CloudCodeResponseChunk & GeminiModelResponse;
+					responseData = JSON.parse(jsonStr) as GeminiModelResponse;
 				} catch {
 					continue;
 				}
 
-				const responseData = chunk.response ?? chunk;
 				const candidate = responseData.candidates?.[0];
 
 				if (candidate?.content?.parts) {
@@ -618,7 +613,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 						code_execution: params.code_execution,
 						url_context: params.url_context,
 					},
-					params.fetch,
+					params.fetch ?? wrapFetchForExtraCa(fetch),
 					params.signal,
 					params.timeoutMs,
 				);

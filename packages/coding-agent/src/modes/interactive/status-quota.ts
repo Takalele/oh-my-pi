@@ -7,7 +7,7 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -112,8 +112,7 @@ export function quotaFromReports(
 		if (report.resetCredits && (!context.identity || reportMatchesExactIdentity(report, context.identity))) {
 			resetReports.push(report);
 		}
-		const limits: readonly UsageLimit[] = report.limits;
-		for (const limit of limits) {
+		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
 			const fraction = limit.amount.usedFraction;

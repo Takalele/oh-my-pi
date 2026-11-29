@@ -22,7 +22,8 @@ describe("outlier catalog policies", () => {
 	test("seed rules distinguish local speech, dictation, and tiny role candidates", () => {
 		const local = Object.fromEntries(seedModels("local").map(spec => [spec.id, buildModel(spec)]));
 		expect(local["phonon-31m"]?.kind).toBe("tts");
-		expect(local["parakeet-tdt-0.6b-v3"]?.kind).toBe("stt");
+		expect(local["fluid-speech-pro"]?.kind).toBe("stt");
+		expect(local["parakeet-tdt-0.6b-v2"]?.kind).toBe("stt");
 		expect(local["nemotron-streaming-en-0.6b"]?.kind).toBe("stt");
 		expect(local["whisper-large-v3-turbo"]?.kind).toBe("stt");
 		expect(local["lfm2.5-230m"]?.kind).toBe("tiny");
@@ -35,6 +36,8 @@ describe("outlier catalog policies", () => {
 			["openai-codex", "gpt-image-2", "image"],
 			["deepinfra", "black-forest-labs/FLUX-2-pro", "image"],
 			["deepinfra", "hexgrad/Kokoro-82M", "tts"],
+			["deepinfra", "Qwen/Qwen3-TTS", "tts"],
+			["deepinfra", "sesame/csm-1b", "tts"],
 			["xai", "grok-tts", "tts"],
 			["xai-oauth", "grok-imagine-image", "image"],
 			["xai-oauth", "grok-tts", "tts"],
@@ -48,16 +51,15 @@ describe("outlier catalog policies", () => {
 
 	test("chat providers carry their grounding capability", () => {
 		const cases = [
-			["google", "google-generative-ai", "gemini", "gemini-3.5-flash"],
-			["google-gemini-cli", "google-gemini-cli", "gemini", "gemini-3.5-flash"],
-			["anthropic", "anthropic-messages", "anthropic", "policy-probe"],
-			["openai-codex", "openai-codex-responses", "codex", "policy-probe"],
-			["xai", "openai-responses", "xai", "policy-probe"],
-			["xai-oauth", "openai-responses", "xai", "policy-probe"],
-			["openrouter", "openrouter", "openrouter", "policy-probe"],
+			["google", "google-generative-ai", "gemini"],
+			["anthropic", "anthropic-messages", "anthropic"],
+			["openai-codex", "openai-codex-responses", "codex"],
+			["xai", "openai-responses", "xai"],
+			["xai-oauth", "openai-responses", "xai"],
+			["openrouter", "openrouter", "openrouter"],
 		] as const;
-		for (const [provider, api, grounding, id] of cases) {
-			expect(buildModel(chatSpec(provider, api, id)).webSearch, `${provider}/${id}`).toBe(grounding);
+		for (const [provider, api, grounding] of cases) {
+			expect(buildModel(chatSpec(provider, api)).webSearch).toBe(grounding);
 		}
 	});
 

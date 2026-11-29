@@ -38,6 +38,7 @@ export function supportsRemoteImageUrls(model: Model): boolean {
 	if (modelMatchesHost(model, "moonshotNative")) return false;
 	if (URL_CAPABLE_OPENAI_APIS[model.api]) return true;
 	if (model.api === "anthropic-messages") return model.provider === "anthropic";
+	// Vertex documents public https URLs for Gemini fileData.
 	return model.api === "google-vertex";
 }
 

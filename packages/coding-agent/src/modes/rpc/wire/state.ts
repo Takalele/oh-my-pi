@@ -314,6 +314,13 @@ export const stateDefs = {
 		total: "number.integer",
 	},
 	SessionCredits: { cost: "number", committedCost: "number", acuCost: "number" },
+	SessionAiu: {
+		nano: doc("number", "Reported charge in nano-AIU (1e9 = 1 AI credit)."),
+		unknownCalls: doc(
+			"number.integer",
+			"Calls whose billing frame never arrived; positive makes `nano` a lower bound.",
+		),
+	},
 	SessionStats: {
 		"sessionFile?": "string",
 		sessionId: "string",
@@ -326,6 +333,7 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
@@ -407,6 +415,11 @@ export const stateDefs = {
 		"A side-question topic: its first turn's fields plus follow-ups; the latest turn is the last follow-up, else the record.",
 	),
 	LoginProvider: { id: "string", name: "string", available: "boolean", authenticated: "boolean" },
+	LogoutAccountManageLink: { label: "string", url: "string" },
+	LogoutAccountConnection: doc(
+		{ disconnectLabel: "string", "manage?": "LogoutAccountManageLink" },
+		"Upstream-disconnect affordance for broker-connected accounts.",
+	),
 	LogoutAccount: doc(
 		{
 			credentialId: "number.integer",
@@ -415,6 +428,7 @@ export const stateDefs = {
 			detail: "string",
 			type: "'api_key' | 'oauth'",
 			active: "boolean",
+			"connection?": "LogoutAccountConnection",
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),

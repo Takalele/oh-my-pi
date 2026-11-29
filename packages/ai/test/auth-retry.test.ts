@@ -51,7 +51,7 @@ describe("isAuthRetryableError", () => {
 			isAuthRetryableError(
 				new OAuthError("OAuth token expired before request", {
 					kind: "token-refresh",
-					provider: "google-gemini-cli",
+					provider: "openai-codex",
 				}),
 			),
 		).toBe(true);
@@ -59,7 +59,7 @@ describe("isAuthRetryableError", () => {
 			isAuthRetryableError(
 				new OAuthError("OAuth provider is misconfigured", {
 					kind: "configuration",
-					provider: "google-gemini-cli",
+					provider: "openai-codex",
 				}),
 			),
 		).toBe(false);

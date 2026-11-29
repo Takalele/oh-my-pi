@@ -1,7 +1,7 @@
 /**
  * Contract: `createSettingsAwareStreamFn` layers session provider settings
- * (`providers.openrouterVariant`,
- * `providers.stream*TimeoutSeconds`, `providers.maxInFlightRequests`,
+ * (`providers.openrouterVariant`, `providers.stream*TimeoutSeconds`,
+ * `providers.maxInFlightRequests`,
  * `model.loopGuard.*`, `textVerbosity` for Responses-family requests)
  * options win — the same wiring the main agent and the advisor agent share so
  * OpenRouter sticky-routing / response caching behaves the same on advisor turns

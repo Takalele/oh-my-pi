@@ -64,8 +64,8 @@ interface StreamLimits {
 	 */
 	providerHandlesStreamTimeouts?: boolean;
 	/**
-	 * The provider retries or fails over when no first event arrives, while the
-	 * shared wrapper continues to own steady-state idle detection.
+	 * The provider retries or fails over when no first event arrives, while
+	 * the shared wrapper continues to own steady-state idle detection.
 	 */
 	providerHandlesFirstEventTimeouts?: boolean;
 	/**
@@ -75,18 +75,24 @@ interface StreamLimits {
 	 */
 	openAIIdleEnvFloorsFirstEvent?: boolean;
 }
+
 /**
- * Cloud Code Assist owns first-event detection because the endpoint can return
- * successful headers and then never emit an SSE event. Keeping the watchdog in
- * the provider lets it retry before surfacing an error; the shared wrapper
- * still catches post-first-event stalls.
+ * Gemini Interactions turns may run up to Google's 3600 s deadline, and a
+ * signature-only thought step can be the only event for minutes (Google's SSE
+ * keep-alive comments are not events), so both watchdogs default to that
+ * deadline. Env and caller overrides still win.
  */
-const GOOGLE_GEMINI_CLI_STREAM_LIMITS: StreamLimits = {
-	providerHandlesFirstEventTimeouts: true,
+const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
+	defaultFirstEventTimeoutMs: 3_600_000,
+	defaultIdleTimeoutMs: 3_600_000,
 };
 
 const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {
 	providerHandlesStreamTimeouts: true,
+};
+
+const GOOGLE_GEMINI_CLI_STREAM_LIMITS: StreamLimits = {
+	providerHandlesFirstEventTimeouts: true,
 };
 
 const OPENAI_IDLE_FLOORED_STREAM_LIMITS: StreamLimits = {
@@ -252,17 +258,24 @@ export const streamGoogle = createLazyProviderStream(
 	mod => mod.streamGoogle,
 );
 
-/** Stream Cloud Code Assist while retaining its first-event watchdog. */
-export const streamGoogleGeminiCli = createLazyProviderStream(
-	() => import("./google-gemini-cli"),
-	mod => mod.streamGoogleGeminiCli,
-	GOOGLE_GEMINI_CLI_STREAM_LIMITS,
+/** Stream Gemini Interactions (per-user quota) through the shared watchdog. */
+export const streamGoogleInteractions = createLazyProviderStream(
+	() => import("./google-interactions"),
+	mod => mod.streamGoogleInteractions,
+	GOOGLE_INTERACTIONS_STREAM_LIMITS,
 );
 
 /** Stream the Vertex API through the shared watchdog. */
 export const streamGoogleVertex = createLazyProviderStream(
 	() => import("./google-vertex"),
 	mod => mod.streamGoogleVertex,
+);
+
+/** Stream Cloud Code Assist while retaining its first-event watchdog. */
+export const streamGoogleGeminiCli = createLazyProviderStream(
+	() => import("./google-gemini-cli"),
+	mod => mod.streamGoogleGeminiCli,
+	GOOGLE_GEMINI_CLI_STREAM_LIMITS,
 );
 
 /**

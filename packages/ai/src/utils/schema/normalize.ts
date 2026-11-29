@@ -1,8 +1,8 @@
 /**
  * Provider-specific JSON Schema normalization used in the request path.
  *
- * Google's Schema proto, Cloud Code Assist's Claude bridge, and MCP/AJV
- * validation all reject different subsets of standard JSON Schema. This module
+ * Google's Schema proto, Moonshot, and MCP/AJV validation all reject
+ * different subsets of standard JSON Schema. This module
  * exposes one option-driven core plus thin dispatchers that pin the option set
  * for each target.
  */
@@ -13,20 +13,17 @@ import { dereferenceJsonSchema } from "./dereference";
 import { upgradeJsonSchemaTo202012 } from "./draft";
 import { areJsonValuesEqual, mergeCompatibleEnumSchemas, mergePropertySchemas } from "./equality";
 import {
-	ALL_CCA_TYPE_SPECIFIC_KEYS,
-	CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS,
-	CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS,
+	ALL_TYPE_SPECIFIC_SCHEMA_KEYS,
 	COMBINATOR_KEYS,
 	LIFTABLE_TO_DESCRIPTION_FIELDS,
 	NON_STRUCTURAL_SCHEMA_KEYS,
+	TYPE_SPECIFIC_SCHEMA_KEYS,
 	UNSUPPORTED_SCHEMA_FIELDS,
 } from "./fields";
 import { isValidJsonSchema } from "./meta-validator";
 import { type DescriptionSpillFormat, spillToDescription } from "./spill";
 import { enter, epochNext, exit, once, stamp } from "./stamps";
 import { isJsonObject, isJsonObjectEmpty, type JsonObject } from "./types";
-
-export type ResidualSchemaIncompatibility = "type-array" | "type-null" | "nullable" | "combiners" | "not";
 
 export interface NormalizeSchemaOptions {
 	/**
@@ -51,15 +48,21 @@ export interface NormalizeSchemaOptions {
 				keys?: (key: string) => boolean;
 				format?: DescriptionSpillFormat;
 		  };
-	mergeObjectCombiners: boolean;
-	collapseSameTypeCombiners: boolean;
-	collapseMixedTypeCombiners: boolean;
-	stripResidualCombinersFixpoint: boolean;
-	extractNullableFromUnions: boolean;
 	inferTypeForBareEnum: boolean;
 	foldOneOfIntoAnyOf: boolean;
 	dropNonScalarEnum: boolean;
 	stringEnumsOnly?: boolean;
+	/**
+	 * Cloud Code Assist combiner projection: merge object-shaped variants into
+	 * `properties`, collapse same-type and mixed-type unions onto one branch,
+	 * then fixpoint-strip residuals created by merging, and lift `null` union
+	 * branches to `nullable`. Off for every other target.
+	 */
+	mergeObjectCombiners?: boolean;
+	collapseSameTypeCombiners?: boolean;
+	collapseMixedTypeCombiners?: boolean;
+	stripResidualCombinersFixpoint?: boolean;
+	extractNullableFromUnions?: boolean;
 	rejectResidualIncompatibilities?: ReadonlyArray<ResidualSchemaIncompatibility>;
 	validateAndFallback?: { fallback: unknown };
 }
@@ -75,14 +78,6 @@ interface NormalizeSchemaWalkOptions extends NormalizeSchemaOptions {
 	booleanIsSubschema: boolean;
 }
 
-interface ResidualIncompatibilityChecks {
-	typeArray: boolean;
-	typeNull: boolean;
-	nullable: boolean;
-	combiners: boolean;
-	not: boolean;
-}
-
 const SNAKE_TO_CAMEL_RENAMES = new Map<string, string>([
 	["additional_properties", "additionalProperties"],
 	["any_of", "anyOf"],
@@ -94,6 +89,24 @@ const JSON_SCHEMA_COMBINERS = ["anyOf", "oneOf"] as const;
 /** The three JSON Schema composition keywords: `anyOf`, `oneOf`, `allOf`. */
 const SCHEMA_COMPOSITION_COMBINERS = ["allOf", "anyOf", "oneOf"] as const;
 type SchemaCombiner = (typeof SCHEMA_COMPOSITION_COMBINERS)[number];
+
+export type ResidualSchemaIncompatibility = "type-array" | "type-null" | "nullable" | "combiners" | "not";
+
+interface ResidualIncompatibilityChecks {
+	typeArray: boolean;
+	typeNull: boolean;
+	nullable: boolean;
+	combiners: boolean;
+	not: boolean;
+}
+
+/** Metadata keys Cloud Code Assist accepts on any type. */
+const CCA_SHARED_SCHEMA_KEYS: Record<string, true> = {
+	title: true,
+	description: true,
+	default: true,
+	examples: true,
+};
 
 /**
  * Keywords whose value is a single subschema (draft 2020-12). A bare `true` /
@@ -194,11 +207,6 @@ function hasUnrepresentableGoogleEnumConstraint(
 	}
 	return false;
 }
-
-const CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA = {
-	type: "object",
-	properties: {},
-} as const;
 
 function isGoogleUnsupportedSchemaField(key: string): boolean {
 	return Object.hasOwn(UNSUPPORTED_SCHEMA_FIELDS, key);
@@ -313,13 +321,13 @@ function splitTypeArrayIntoAnyOf(obj: JsonObject): JsonObject {
 	if (types.length < 2) return obj;
 	const branches = types.map(type => {
 		const schema: JsonObject = { type };
-		return { schema, keys: CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[type] ?? {} };
+		return { schema, keys: TYPE_SPECIFIC_SCHEMA_KEYS[type] ?? {} };
 	});
 	const out: JsonObject = {};
 	for (const key in obj) {
 		if (!Object.hasOwn(obj, key) || key === "type") continue;
 		const value = obj[key];
-		if (!Object.hasOwn(ALL_CCA_TYPE_SPECIFIC_KEYS, key)) {
+		if (!Object.hasOwn(ALL_TYPE_SPECIFIC_SCHEMA_KEYS, key)) {
 			out[key] = value;
 			continue;
 		}
@@ -334,9 +342,9 @@ function splitTypeArrayIntoAnyOf(obj: JsonObject): JsonObject {
 
 /** Deletes keywords that constrain a JSON type other than `type`, e.g. `items` on a string node. */
 function dropForeignTypeKeywords(schema: JsonObject, type: string): void {
-	const allowed = CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[type] ?? {};
+	const allowed = TYPE_SPECIFIC_SCHEMA_KEYS[type] ?? {};
 	for (const key in schema) {
-		if (Object.hasOwn(ALL_CCA_TYPE_SPECIFIC_KEYS, key) && !Object.hasOwn(allowed, key)) delete schema[key];
+		if (Object.hasOwn(ALL_TYPE_SPECIFIC_SCHEMA_KEYS, key) && !Object.hasOwn(allowed, key)) delete schema[key];
 	}
 }
 
@@ -607,140 +615,16 @@ function applyNodePostProcessing(schema: JsonObject, options: NormalizeSchemaWal
 	return current;
 }
 
-/** MFJS recognizes only `anyOf`; fold any residual `oneOf` into it (merging when both are present). */
-function foldOneOfIntoAnyOf(schema: JsonObject): JsonObject {
-	if (!Array.isArray(schema.oneOf)) return schema;
-	const rest = copySchemaWithout(schema, "oneOf");
-	const existing = Array.isArray(rest.anyOf) ? (rest.anyOf as unknown[]) : [];
-	rest.anyOf = [...existing, ...(schema.oneOf as unknown[])];
-	return rest;
-}
-
-/** MFJS `enum` admits only string/number literals; drop an enum carrying other types, keeping the inferred `type`. */
-function dropNonScalarEnumForMfjs(schema: JsonObject): JsonObject {
-	if (!Array.isArray(schema.enum)) return schema;
-	const allScalar = (schema.enum as unknown[]).every(v => typeof v === "string" || typeof v === "number");
-	if (allScalar) return schema;
-	return copySchemaWithout(schema, "enum");
-}
-
-/** Google's Schema enum field accepts string values only; omit unsupported enums without dropping the node's type. */
-function dropNonStringEnumForGoogle(schema: JsonObject): JsonObject {
-	if (!Array.isArray(schema.enum)) return schema;
-	const isStringEnum = schema.enum.length > 0 && schema.enum.every(value => typeof value === "string");
-	return isStringEnum ? schema : copySchemaWithout(schema, "enum");
-}
-
-/** Copy all keys from a schema except the specified combiner key. */
-export function copySchemaWithout(schema: JsonObject, combiner: string): JsonObject {
-	const { [combiner]: _, ...rest } = schema;
-	return rest;
-}
-
-function mergeObjectCombinerVariants(schema: JsonObject, combiner: SchemaCombiner): JsonObject {
-	const variantsRaw = schema[combiner];
-	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) {
-		return schema;
-	}
-
-	const variants: JsonObject[] = [];
-	for (const entry of variantsRaw) {
-		if (!isJsonObject(entry)) {
-			return schema;
-		}
-		const variantType = entry.type;
-		const hasObjectShape =
-			isJsonObject(entry.properties) ||
-			Array.isArray(entry.required) ||
-			Object.hasOwn(entry, "additionalProperties");
-		if (variantType === undefined && !hasObjectShape) {
-			return schema;
-		}
-		if (variantType !== undefined && variantType !== "object") {
-			return schema;
-		}
-		if (entry.properties !== undefined && !isJsonObject(entry.properties)) {
-			return schema;
-		}
-		if (entry.required !== undefined && !Array.isArray(entry.required)) {
-			return schema;
-		}
-		variants.push(entry);
-	}
-
-	const mergedProperties: JsonObject = {};
-	const ownProperties = isJsonObject(schema.properties) ? schema.properties : {};
-	for (const name in ownProperties) {
-		if (Object.hasOwn(ownProperties, name)) mergedProperties[name] = ownProperties[name];
-	}
-
-	for (const variant of variants) {
-		const properties = isJsonObject(variant.properties) ? variant.properties : {};
-		for (const name in properties) {
-			if (!Object.hasOwn(properties, name)) continue;
-			const propertySchema = properties[name];
-			const existingSchema = mergedProperties[name];
-			mergedProperties[name] =
-				existingSchema === undefined ? propertySchema : mergePropertySchemas(existingSchema, propertySchema);
-		}
-	}
-
-	const nextSchema = copySchemaWithout(schema, combiner);
-	nextSchema.type = "object";
-	nextSchema.properties = mergedProperties;
-
-	const branchRequired = variants.map(variant =>
-		Array.isArray(variant.required) ? variant.required.filter((r): r is string => typeof r === "string") : [],
-	);
-	let combinedRequired: string[];
-	if (combiner === "allOf") {
-		// allOf demands every branch, so the canonical `required` is the union of
-		// branch requirements — carrying that union does not narrow acceptance.
-		const union = new Set<string>();
-		for (const required of branchRequired) {
-			for (const name of required) union.add(name);
-		}
-		combinedRequired = [...union];
-	} else {
-		// anyOf/oneOf accept any single branch, so only fields every branch
-		// requires stay required in the widened projection.
-		let intersection: string[] | undefined;
-		for (const required of branchRequired) {
-			if (intersection === undefined) {
-				intersection = [...required];
-			} else {
-				const reqSet = new Set(required);
-				intersection = intersection.filter(r => reqSet.has(r));
-			}
-		}
-		combinedRequired = intersection ?? [];
-	}
-	const parentRequired = Array.isArray(schema.required)
-		? schema.required.filter((r): r is string => typeof r === "string")
-		: [];
-	const safeRequired = new Set<string>();
-	for (const name of combinedRequired) {
-		if (Object.hasOwn(mergedProperties, name)) safeRequired.add(name);
-	}
-	for (const name of parentRequired) {
-		if (Object.hasOwn(ownProperties, name) && Object.hasOwn(mergedProperties, name)) {
-			safeRequired.add(name);
-		}
-	}
-	const requiredInPropertyOrder: string[] = [];
-	for (const name in mergedProperties) {
-		if (Object.hasOwn(mergedProperties, name) && safeRequired.has(name)) requiredInPropertyOrder.push(name);
-	}
-	if (requiredInPropertyOrder.length > 0) {
-		nextSchema.required = requiredInPropertyOrder;
-	} else {
-		delete nextSchema.required;
-	}
-
-	return nextSchema;
-}
-
-function collapseMixedTypeCombinerVariants(schema: JsonObject, combiner: "anyOf" | "oneOf"): JsonObject {
+/**
+ * Cloud Code Assist: a union whose branches are distinct scalar/array types
+ * narrows onto the first non-`null` branch, merging the branches' fields when
+ * they agree. Bail (return unchanged) on any disagreement so the residual
+ * fallback handles it instead of mislabeling the node.
+ */
+function collapseMixedTypeCombinerVariants(
+	schema: JsonObject,
+	combiner: (typeof JSON_SCHEMA_COMBINERS)[number],
+): JsonObject {
 	const variantsRaw = schema[combiner];
 	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) {
 		return schema;
@@ -759,7 +643,7 @@ function collapseMixedTypeCombinerVariants(schema: JsonObject, combiner: "anyOf"
 			return schema;
 		}
 
-		const allowedKeys = CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[variantType];
+		const allowedKeys = TYPE_SPECIFIC_SCHEMA_KEYS[variantType];
 		if (!allowedKeys) {
 			return schema;
 		}
@@ -768,7 +652,7 @@ function collapseMixedTypeCombinerVariants(schema: JsonObject, combiner: "anyOf"
 			if (!Object.hasOwn(entry, key)) continue;
 			const variantValue = entry[key];
 			if (key === "type") continue;
-			if (!Object.hasOwn(allowedKeys, key) && !Object.hasOwn(CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS, key)) {
+			if (!Object.hasOwn(allowedKeys, key) && !Object.hasOwn(CCA_SHARED_SCHEMA_KEYS, key)) {
 				return schema;
 			}
 
@@ -794,14 +678,14 @@ function collapseMixedTypeCombinerVariants(schema: JsonObject, combiner: "anyOf"
 	const nonNullTypes = variantTypes.filter(t => t !== "null");
 	const chosenType: string = nonNullTypes[0] ?? variantTypes[0];
 	nextSchema.type = chosenType;
-	const chosenTypeAllowedKeys = CLOUD_CODE_ASSIST_TYPE_SPECIFIC_KEYS[chosenType] ?? {};
+	const chosenTypeAllowedKeys = TYPE_SPECIFIC_SCHEMA_KEYS[chosenType] ?? {};
 	// Sibling keys copied from the parent may belong to a different type.
 	dropForeignTypeKeywords(nextSchema, chosenType);
 
 	for (const key in mergedVariantFields) {
 		if (!Object.hasOwn(mergedVariantFields, key)) continue;
 		// Drop type-specific keys that don't belong to the chosen type
-		if (!Object.hasOwn(chosenTypeAllowedKeys, key) && !Object.hasOwn(CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS, key)) {
+		if (!Object.hasOwn(chosenTypeAllowedKeys, key) && !Object.hasOwn(CCA_SHARED_SCHEMA_KEYS, key)) {
 			continue;
 		}
 		const value = mergedVariantFields[key];
@@ -825,7 +709,10 @@ function mergeSchemaDescriptions(existing: unknown, incoming: unknown): string {
 	return `${existing}\n\n${incoming}`;
 }
 
-function collapseSameTypeCombinerVariants(schema: JsonObject, combiner: "anyOf" | "oneOf"): JsonObject {
+function collapseSameTypeCombinerVariants(
+	schema: JsonObject,
+	combiner: (typeof JSON_SCHEMA_COMBINERS)[number],
+): JsonObject {
 	const variantsRaw = schema[combiner];
 	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) return schema;
 	let commonType: string | undefined;
@@ -1128,6 +1015,139 @@ function hasResidualSchemaIncompatibilities(
 	return false;
 }
 
+/** MFJS recognizes only `anyOf`; fold any residual `oneOf` into it (merging when both are present). */
+function foldOneOfIntoAnyOf(schema: JsonObject): JsonObject {
+	if (!Array.isArray(schema.oneOf)) return schema;
+	const rest = copySchemaWithout(schema, "oneOf");
+	const existing = Array.isArray(rest.anyOf) ? (rest.anyOf as unknown[]) : [];
+	rest.anyOf = [...existing, ...(schema.oneOf as unknown[])];
+	return rest;
+}
+
+/** MFJS `enum` admits only string/number literals; drop an enum carrying other types, keeping the inferred `type`. */
+function dropNonScalarEnumForMfjs(schema: JsonObject): JsonObject {
+	if (!Array.isArray(schema.enum)) return schema;
+	const allScalar = (schema.enum as unknown[]).every(v => typeof v === "string" || typeof v === "number");
+	if (allScalar) return schema;
+	return copySchemaWithout(schema, "enum");
+}
+
+/** Google's Schema enum field accepts string values only; omit unsupported enums without dropping the node's type. */
+function dropNonStringEnumForGoogle(schema: JsonObject): JsonObject {
+	if (!Array.isArray(schema.enum)) return schema;
+	const isStringEnum = schema.enum.length > 0 && schema.enum.every(value => typeof value === "string");
+	return isStringEnum ? schema : copySchemaWithout(schema, "enum");
+}
+
+/** Copy all keys from a schema except the specified combiner key. */
+export function copySchemaWithout(schema: JsonObject, combiner: string): JsonObject {
+	const { [combiner]: _, ...rest } = schema;
+	return rest;
+}
+
+function mergeObjectCombinerVariants(schema: JsonObject, combiner: SchemaCombiner): JsonObject {
+	const variantsRaw = schema[combiner];
+	if (!Array.isArray(variantsRaw) || variantsRaw.length === 0) {
+		return schema;
+	}
+
+	const variants: JsonObject[] = [];
+	for (const entry of variantsRaw) {
+		if (!isJsonObject(entry)) {
+			return schema;
+		}
+		const variantType = entry.type;
+		const hasObjectShape =
+			isJsonObject(entry.properties) ||
+			Array.isArray(entry.required) ||
+			Object.hasOwn(entry, "additionalProperties");
+		if (variantType === undefined && !hasObjectShape) {
+			return schema;
+		}
+		if (variantType !== undefined && variantType !== "object") {
+			return schema;
+		}
+		if (entry.properties !== undefined && !isJsonObject(entry.properties)) {
+			return schema;
+		}
+		if (entry.required !== undefined && !Array.isArray(entry.required)) {
+			return schema;
+		}
+		variants.push(entry);
+	}
+
+	const mergedProperties: JsonObject = {};
+	const ownProperties = isJsonObject(schema.properties) ? schema.properties : {};
+	for (const name in ownProperties) {
+		if (Object.hasOwn(ownProperties, name)) mergedProperties[name] = ownProperties[name];
+	}
+
+	for (const variant of variants) {
+		const properties = isJsonObject(variant.properties) ? variant.properties : {};
+		for (const name in properties) {
+			if (!Object.hasOwn(properties, name)) continue;
+			const propertySchema = properties[name];
+			const existingSchema = mergedProperties[name];
+			mergedProperties[name] =
+				existingSchema === undefined ? propertySchema : mergePropertySchemas(existingSchema, propertySchema);
+		}
+	}
+
+	const nextSchema = copySchemaWithout(schema, combiner);
+	nextSchema.type = "object";
+	nextSchema.properties = mergedProperties;
+
+	const branchRequired = variants.map(variant =>
+		Array.isArray(variant.required) ? variant.required.filter((r): r is string => typeof r === "string") : [],
+	);
+	let combinedRequired: string[];
+	if (combiner === "allOf") {
+		// allOf demands every branch, so the canonical `required` is the union of
+		// branch requirements — carrying that union does not narrow acceptance.
+		const union = new Set<string>();
+		for (const required of branchRequired) {
+			for (const name of required) union.add(name);
+		}
+		combinedRequired = [...union];
+	} else {
+		// anyOf/oneOf accept any single branch, so only fields every branch
+		// requires stay required in the widened projection.
+		let intersection: string[] | undefined;
+		for (const required of branchRequired) {
+			if (intersection === undefined) {
+				intersection = [...required];
+			} else {
+				const reqSet = new Set(required);
+				intersection = intersection.filter(r => reqSet.has(r));
+			}
+		}
+		combinedRequired = intersection ?? [];
+	}
+	const parentRequired = Array.isArray(schema.required)
+		? schema.required.filter((r): r is string => typeof r === "string")
+		: [];
+	const safeRequired = new Set<string>();
+	for (const name of combinedRequired) {
+		if (Object.hasOwn(mergedProperties, name)) safeRequired.add(name);
+	}
+	for (const name of parentRequired) {
+		if (Object.hasOwn(ownProperties, name) && Object.hasOwn(mergedProperties, name)) {
+			safeRequired.add(name);
+		}
+	}
+	const requiredInPropertyOrder: string[] = [];
+	for (const name in mergedProperties) {
+		if (Object.hasOwn(mergedProperties, name) && safeRequired.has(name)) requiredInPropertyOrder.push(name);
+	}
+	if (requiredInPropertyOrder.length > 0) {
+		nextSchema.required = requiredInPropertyOrder;
+	} else {
+		delete nextSchema.required;
+	}
+
+	return nextSchema;
+}
+
 /**
  * True when a JSON Schema subtree carries any composition keyword (`anyOf`,
  * `oneOf`, `allOf`) in a schema position. Property *names* that happen to equal
@@ -1306,11 +1326,6 @@ export function normalizeSchemaForGoogle(value: unknown): unknown {
 		autoPropertyOrdering: true,
 		ensureObjectProperties: true,
 		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: true,
 		dropNonScalarEnum: false,
 		stringEnumsOnly: true,
@@ -1318,6 +1333,18 @@ export function normalizeSchemaForGoogle(value: unknown): unknown {
 	});
 }
 
+const CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA = {
+	type: "object",
+	properties: {},
+} as const;
+
+/**
+ * Cloud Code Assist's Claude reader takes the legacy `parameters` field with a
+ * draft-07-style schema: composition keywords are projected away (merge,
+ * same-type and mixed-type collapse, fixpoint strip) and null branches become
+ * `nullable`; any residual combiner, `not`, `nullable`, or type array falls
+ * back to an empty object schema so the host's translator never 400s.
+ */
 export function normalizeSchemaForCCA(value: unknown): unknown {
 	return normalizeSchema(value, {
 		coerceBooleanSubschemas: "standard",
@@ -1353,11 +1380,6 @@ export function normalizeSchemaForMCP(value: unknown): unknown {
 		autoPropertyOrdering: false,
 		ensureObjectProperties: false,
 		liftStrippedToDescription: false,
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: false,
 		dropNonScalarEnum: false,
 	});
@@ -1405,11 +1427,6 @@ export function normalizeSchemaForMoonshot(value: unknown): unknown {
 		autoPropertyOrdering: false,
 		ensureObjectProperties: false,
 		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
 		inferTypeForBareEnum: true,
 		dropNonScalarEnum: true,
 		foldOneOfIntoAnyOf: true,

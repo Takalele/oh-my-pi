@@ -89,6 +89,9 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -716,6 +719,13 @@ export interface SessionCredits {
 	acuCost: number;
 }
 
+export interface SessionAiu {
+	/** Reported charge in nano-AIU (1e9 = 1 AI credit). */
+	nano: number;
+	/** Calls whose billing frame never arrived; positive makes `nano` a lower bound. */
+	unknownCalls: number;
+}
+
 export interface SessionStats {
 	sessionId: string;
 	userMessages: number;
@@ -728,6 +738,8 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Server-reported AI credits of the session and its subagent tree. */
+	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
@@ -837,6 +849,17 @@ export interface LoginProvider {
 	authenticated: boolean;
 }
 
+export interface LogoutAccountManageLink {
+	label: string;
+	url: string;
+}
+
+/** Upstream-disconnect affordance for broker-connected accounts. */
+export interface LogoutAccountConnection {
+	disconnectLabel: string;
+	manage?: LogoutAccountManageLink;
+}
+
 /** A stored credential `logout` can remove; `active` marks credentials the session may be using. */
 export interface LogoutAccount {
 	credentialId: number;
@@ -845,6 +868,7 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	connection?: LogoutAccountConnection;
 }
 
 export interface HandoffResult {
@@ -1675,6 +1699,10 @@ export interface NewSessionParams {
 	parentSession?: string;
 }
 
+export interface ClearContextResult {
+	droppedCount: number;
+}
+
 export interface OpenSessionParams {
 	sessionDir: string;
 	provider?: string;
@@ -1978,6 +2006,7 @@ export interface LogoutParams {
 
 export interface LogoutResult {
 	remainingSource?: string;
+	signOutError?: string;
 }
 
 export interface PredictWordParams {
@@ -2031,6 +2060,7 @@ export interface RpcWireCommands {
 	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
+	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };

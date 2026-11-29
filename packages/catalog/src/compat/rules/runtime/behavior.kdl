@@ -16,10 +16,9 @@ behavior {
 	// `opencode` key now maps to `opencode-zen`, so fresh discovery never emits
 	// it, but its legacy rows survived as previous-snapshot zombies (no
 	// descriptor makes it authoritative to prune), surfacing a dead, un-authable
-	// `opencode` provider in the picker. `google-gemini-cli` was removed as a
-	// standalone provider; its `google-gemini-cli` API id remains for
-	// Antigravity/custom users.
-	retired-providers "wafer-pass" "wandb" "opencode"
+	// `opencode` provider in the picker. `google-antigravity` was removed outright;
+	// `google-gemini-cli` (Cloud Code Assist) is retained on this branch.
+	retired-providers "wafer-pass" "wandb" "opencode" "google-antigravity"
 
 	// ClinePass exposes gateway-specific limits, pricing, and reasoning
 	// controls; matching them by bare model id contaminates unrelated proxy
@@ -99,8 +98,8 @@ behavior {
 			"muse-spark-open" "muse-spark-1.2" "muse-spark-1.3" \
 			"gpt-5.6-luna" "gpt-5.5" "gpt-5.5-fast" "gpt-5.5-pro" "gpt-5.4" "gpt-5.4-fast" "gpt-5.4-mini" \
 			"gpt-5.4-mini-fast" "gpt-5.3-codex" "gpt-5.3-codex-fast" "gpt-5.2" "garnet-07-15" \
-			"gemini-4-carbon" "gemini-4-argon" "gemini-3.1-pro-preview" "gemini-3.8-flash" "gemini-3.7-flash" "gemini-3.6-flash" \
-			"gemini-3.5-flash" "gemini-3-flash-preview" "grok-4.7" "grok-4.6" "grok-4.5" "atlas-07-21" \
+			"gemini-4-neon" "gemini-4-hydrogen" "gemini-4-carbon" "gemini-4-argon" "gemini-3.1-pro-preview" "gemini-3.8-flash" \
+			"gemini-3.7-flash" "gemini-3.6-flash" "gemini-3.5-flash" "gemini-3-flash-preview" "grok-4.7" "grok-4.6" "grok-4.5" "atlas-07-21" \
 			"aster-07-15" "gpt-image-2.6-sunburst" "gpt-image-2.6-flare" "gpt-image-2.5-sunburst" "gpt-image-2.5-flare" \
 			"gemini-3-pro-image-preview"
 	}
@@ -330,7 +329,8 @@ behavior {
 			exact="gpt-5.4-mini" exact="gpt-5.4-mini-fast" exact="gpt-5.3-codex" exact="gpt-5.3-codex-fast" \
 			exact="gpt-5.2" exact="grok-4.7" exact="grok-4.6" exact="grok-4.5" exact="gpt-image-2.6-sunburst" \
 			exact="gpt-image-2.6-flare" exact="gpt-image-2.5-sunburst" exact="gpt-image-2.5-flare"
-		route "google-generate" exact="garnet-07-15" exact="gemini-4-carbon" exact="gemini-4-argon" exact="gemini-3.1-pro-preview" exact="gemini-3.8-flash" \
+		route "google-generate" exact="garnet-07-15" exact="gemini-4-neon" exact="gemini-4-hydrogen" exact="gemini-4-carbon" \
+			exact="gemini-4-argon" exact="gemini-3.1-pro-preview" exact="gemini-3.8-flash" \
 			exact="gemini-3.7-flash" exact="gemini-3.6-flash" exact="gemini-3.5-flash" \
 			exact="gemini-3-flash-preview" exact="gemini-3-pro-image-preview"
 		route "openai-completions" exact="inkling" exact="mistral-large-4" exact="mistral-medium-3.5" exact="glm-5.3-flash" \
@@ -370,6 +370,15 @@ behavior {
 		limits "kimi-for-coding" max-tokens=32768
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
+	// Same per-family output ceilings for the global (kimi.ai) deployment.
+	model-limits provider="kimi-code-global" {
+		limits "k3" max-tokens=131072
+		limits "k3-256k" max-tokens=131072
+		limits "k3.1-pro" max-tokens=131072
+		limits "k3.1-pro-highspeed" max-tokens=131072
+		limits "kimi-for-coding" max-tokens=32768
+		limits "kimi-for-coding-highspeed" max-tokens=32768
+	}
 	// Bedrock lists conversational SKUs OMP cannot drive over Converse
 	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
@@ -396,8 +405,7 @@ behavior {
 	pricing-peer provider="xai-oauth" peers="xai" {
 		alias "grok-4.20-multi-agent-0309" peer-id="grok-4.20-multi-agent-beta-latest"
 	}
-	// Token Plan rows report zero cost upstream; like the
-	// SuperGrok rules above, they show the pay-as-you-go equivalent (Credits
+	// Token Plan rows report zero cost upstream; like the SuperGrok rules above, they show the pay-as-you-go equivalent (Credits
 	// overflow is billed at the PAYG list price). MiniMax-M3.1-Flash-Preview has
 	// no published price and borrows the MiniMax-M3 rate as an estimate.
 	pricing-peer provider="minimax-code" peers="minimax" {
@@ -519,7 +527,7 @@ behavior {
 		model "xai-oauth/grok-tts"
 	}
 	role-defaults "dictation" {
-		model "local/parakeet-tdt-0.6b-v3"
+		model "local/fluid-speech-pro"
 	}
 	// Pinned: TypeSafe's `jev-latest` alias moves only after a release ships (jev-1.14.0 shipped 2026-10-14; the alias moved 2026-10-22).
 	role-defaults "judge" {

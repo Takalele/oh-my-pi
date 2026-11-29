@@ -24,19 +24,16 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 async function captureGenerationConfig(
 	model: Model<Api>,
 	maxTokens: number | undefined,
-	options: { apiKey?: string; thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
+	options: { thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
 ): Promise<GenerationConfig | undefined> {
 	let generationConfig: GenerationConfig | undefined;
 	const fetch: FetchImpl = async (_url, init) => {
-		const body = JSON.parse(init?.body as string) as {
-			generationConfig?: GenerationConfig;
-			request?: { generationConfig?: GenerationConfig };
-		};
-		generationConfig = body.request?.generationConfig ?? body.generationConfig;
+		const body = JSON.parse(init?.body as string) as { generationConfig?: GenerationConfig };
+		generationConfig = body.generationConfig;
 		return new Response('{"error":{"message":"bad request"}}', { status: 400 });
 	};
 	await streamSimple(model, ctx, {
-		apiKey: options.apiKey ?? "k",
+		apiKey: "k",
 		maxTokens,
 		reasoning: options.reasoning ?? Effort.High,
 		thinkingBudgets: options.thinkingBudgets,
@@ -47,20 +44,10 @@ async function captureGenerationConfig(
 
 describe("Google thinking headroom in maxOutputTokens", () => {
 	it.each([
-		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview"), "k"],
-		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview"), "k"],
-		[
-			// The Cloud Code Assist envelope nests generationConfig under `request`.
-			"google-gemini-cli level",
-			{
-				...bundled("google", "gemini-4-argon"),
-				api: "google-gemini-cli",
-				provider: "google-gemini-cli",
-			} satisfies Model<Api>,
-			JSON.stringify({ token: "t", projectId: "p" }),
-		],
-	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model, apiKey) => {
-		const config = await captureGenerationConfig(model, 512, { apiKey });
+		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview")],
+		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview")],
+	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model) => {
+		const config = await captureGenerationConfig(model, 512);
 
 		expect(config?.maxOutputTokens).toBe(512 + 16384);
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("HIGH");

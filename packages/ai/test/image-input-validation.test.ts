@@ -157,12 +157,6 @@ function createFetch(calls: FetchCall[]): FetchImpl {
 	return async (input, init) => {
 		const url = String(input);
 		calls.push({ url, init });
-		if (url.includes("fetchAvailableModels")) return new Response("{}", { status: 404 });
-		if (url.includes(":streamGenerateContent")) {
-			return new Response('data: {"response":{"candidates":[]}}\n\n', {
-				headers: { "content-type": "text/event-stream" },
-			});
-		}
 		if (url.endsWith("/responses")) {
 			return new Response(JSON.stringify({ output: [] }), { headers: { "content-type": "application/json" } });
 		}

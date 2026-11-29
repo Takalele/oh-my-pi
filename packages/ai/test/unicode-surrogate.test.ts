@@ -5,17 +5,16 @@ import type { Api, Context, Model, OptionsForApi, ToolResultMessage } from "@oh-
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-// Empty schema for test tools - must be proper OBJECT type for Cloud Code Assist
+// Empty schema for test tools - must be a proper OBJECT type
 const emptySchema = type({});
 
 // Resolve OAuth tokens at module level (async, runs before tests)
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-gemini-cli"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, geminiCliToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = oauthTokens;
 
 /**
  * Test for Unicode surrogate pair handling in tool results.
@@ -467,35 +466,6 @@ describe("AI Providers Unicode Surrogate Pair Tests", () => {
 			async () => {
 				const llm = getBundledModel("github-copilot", "claude-sonnet-4");
 				await testUnpairedHighSurrogate(llm, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Google Gemini CLI Provider Unicode Handling", () => {
-		it.skipIf(!geminiCliToken)(
-			"gemini-2.5-flash - should handle emoji in tool results",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testEmojiInToolResults(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!geminiCliToken)(
-			"gemini-2.5-flash - should handle real-world LinkedIn comment data with emoji",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testRealWorldLinkedInData(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!geminiCliToken)(
-			"gemini-2.5-flash - should handle unpaired high surrogate (0xD83D) in tool results",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testUnpairedHighSurrogate(llm, { apiKey: geminiCliToken });
 			},
 			{ retry: 3, timeout: 30000 },
 		);

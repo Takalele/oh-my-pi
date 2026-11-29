@@ -102,7 +102,7 @@ describe("image-count-budget", () => {
 		expect(imageCountBudget(imageModel(provider, api, baseUrl, id))).toBe(budget);
 	});
 
-	test("Cursor's Claude routes and default route carry Claude's 20-image many-image limit", () => {
+	test("Claude on Cursor, and Cursor's default route, carry Claude's 20-image many-image limit", () => {
 		for (const [provider, api, baseUrl, id] of [
 			["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high"],
 			["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet"],

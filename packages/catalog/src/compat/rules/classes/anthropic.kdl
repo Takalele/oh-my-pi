@@ -42,6 +42,10 @@ class "anthropic" {
 		max-tokens 4784
 	}
 	family "opus" {
+		// The 8×16 grid improved English QA recall on both Opus 5.5 samples.
+		revision "=5.5" {
+			snapcompact-variant "8on16-bw"
+		}
 		revision "<4.7" {
 			image-tokenization {
 				regime "anthropic-patch"
@@ -293,11 +297,6 @@ class "anthropic" {
 				supports-turn-scoped-system #true
 			}
 		}
-		family "fable" {
-			revision ">=5.1" {
-				supports-thinking-binding-controls #true
-			}
-		}
 		family "sonnet" {
 			revision ">=5.5" {
 				supports-mid-conversation-system #true
@@ -317,7 +316,7 @@ class "anthropic" {
 			}
 		}
 	}
-	// Vertex rejects `thinking.block_binding` on Sonnet 5.5 with 400
+	// Vertex rejects `thinking.block_binding` on Sonnet 5.5 and Fable 5.2 with 400
 	// `thinking.adaptive.block_binding: Extra inputs are not permitted`,
 	// per-message `output_config` with 400 `messages.N.output_config: Extra
 	// inputs are not permitted` (it takes no `output_config.effort` at all; see
@@ -330,6 +329,7 @@ class "anthropic" {
 				supports-mid-conversation-tool-changes #true
 			}
 			revision ">=5.1" {
+				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
 			}
 		}
@@ -434,6 +434,13 @@ class "anthropic" {
 		}
 		revision ">=3.7 <4.6" {
 			thinking-efforts "minimal" "low" "medium" "high"
+		}
+	}
+	on "amazon-bedrock" {
+		family "sonnet" {
+			revision ">=4.6 <5" {
+				thinking-mode "budget"
+			}
 		}
 	}
 	on "anthropic" "cloudflare-ai-gateway" "github-copilot" "google-vertex" "opencode-go" \
@@ -785,17 +792,17 @@ class "anthropic" {
 			}
 		}
 	}
-	// Claude 3.5 Haiku OAuth requests omit the Claude Code instruction.
-	family "haiku" {
-		revision "=3.5" {
-			inject-claude-code-instruction #false
-		}
-	}
 
 	// Cloud Code Assist exposes Claude through Google's wire envelope.
 	on "google-gemini-cli" {
 		supports-function-part-id #true
 		cca-legacy-parameters-schema #true
+	}
+	// Claude 3.5 Haiku OAuth requests omit the Claude Code instruction.
+	family "haiku" {
+		revision "=3.5" {
+			inject-claude-code-instruction #false
+		}
 	}
 }
 

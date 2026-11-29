@@ -178,7 +178,7 @@ describe("renderUsageReports (#3268 TUI aggregate)", () => {
 	});
 
 	it("keeps distinct buckets that share a label and window as separate rows (#16790)", () => {
-		// A provider's Google counter: a drained Gemini 4 Argon weekly bucket
+		// A drained Gemini Argon weekly bucket
 		// beside a barely-used shared Gemini weekly bucket. Both limits share the
 		// label and window, so label|window-keyed grouping merged them into one
 		// group whose "% free" was the mean (50%), hiding the drained bucket. The
