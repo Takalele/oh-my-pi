@@ -725,6 +725,8 @@ class BashResult:
     """The command ended in another directory than it started in; the next command starts in its own cwd."""
     errexit: bool | None = None
     """The command ended with `set -e` on; the next command starts with it off."""
+    exited: bool | None = None
+    """The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."""
     images: tuple[ImageContent, ...] | None = None
     trace: JsonObject | None = None
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
@@ -1039,19 +1041,6 @@ class LoginProvider:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class LogoutAccountManageLink:
-    label: str
-    url: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class LogoutAccountConnection:
-    """Upstream-disconnect affordance for broker-connected accounts."""
-    disconnect_label: str
-    manage: LogoutAccountManageLink | None = None
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutAccount:
     """A stored credential `logout` can remove; `active` marks credentials the session may be using."""
     credential_id: int
@@ -1061,6 +1050,21 @@ class LogoutAccount:
     type: Literal["api_key", "oauth"]
     active: bool
     connection: LogoutAccountConnection | None = None
+    """Present when signing out can also disconnect the account at the provider."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountConnection:
+    disconnect_label: str
+    """Label for the action that disconnects the account at the provider."""
+    manage: LogoutAccountLink | None = None
+    """Provider page where the connection can be managed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountLink:
+    label: str
+    url: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2217,6 +2221,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         working_dir=optional(payload, "workingDir", decode_str, path),
         moved_cwd=optional(payload, "movedCwd", decode_bool, path),
         errexit=optional(payload, "errexit", decode_bool, path),
+        exited=optional(payload, "exited", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
         fork=optional(payload, "fork", parse_shell_fork_outcome, path),
@@ -2557,22 +2562,6 @@ def parse_login_provider(value: object, path: str = "LoginProvider") -> LoginPro
     )
 
 
-def parse_logout_account_manage_link(value: object, path: str = "LogoutAccountManageLink") -> LogoutAccountManageLink:
-    payload = expect_object(value, path)
-    return LogoutAccountManageLink(
-        label=required(payload, "label", decode_str, path),
-        url=required(payload, "url", decode_str, path),
-    )
-
-
-def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
-    payload = expect_object(value, path)
-    return LogoutAccountConnection(
-        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
-        manage=optional(payload, "manage", parse_logout_account_manage_link, path),
-    )
-
-
 def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAccount:
     payload = expect_object(value, path)
     return LogoutAccount(
@@ -2583,6 +2572,22 @@ def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAc
         type=required(payload, "type", cast('Decoder[Literal["api_key", "oauth"]]', literal(frozenset({"api_key", "oauth"}))), path),
         active=required(payload, "active", decode_bool, path),
         connection=optional(payload, "connection", parse_logout_account_connection, path),
+    )
+
+
+def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
+    payload = expect_object(value, path)
+    return LogoutAccountConnection(
+        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
+        manage=optional(payload, "manage", parse_logout_account_link, path),
+    )
+
+
+def parse_logout_account_link(value: object, path: str = "LogoutAccountLink") -> LogoutAccountLink:
+    payload = expect_object(value, path)
+    return LogoutAccountLink(
+        label=required(payload, "label", decode_str, path),
+        url=required(payload, "url", decode_str, path),
     )
 
 
@@ -4370,7 +4375,7 @@ __all__ = [
     "LoginProvider",
     "LogoutAccount",
     "LogoutAccountConnection",
-    "LogoutAccountManageLink",
+    "LogoutAccountLink",
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
@@ -4566,7 +4571,7 @@ __all__ = [
     "parse_login_provider",
     "parse_logout_account",
     "parse_logout_account_connection",
-    "parse_logout_account_manage_link",
+    "parse_logout_account_link",
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
