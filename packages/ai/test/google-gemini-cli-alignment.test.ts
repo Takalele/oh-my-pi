@@ -55,6 +55,14 @@ async function streamParts(model: Model<"google-gemini-cli">, frames: unknown[][
 	}).result();
 }
 
+/** `content` reduced to its contract fields: ordering and signature placement, not timing. */
+function contract(content: unknown[]): Record<string, unknown>[] {
+	return content.map(block => {
+		const { duration, ttft, ...rest } = block as Record<string, unknown>;
+		return Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined));
+	});
+}
+
 const VALIDATION_URL = "https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=AKgnsbtTOKEN";
 
 const validationRequiredBody = JSON.stringify({
@@ -698,7 +706,7 @@ describe("Google Gemini CLI alignment", () => {
 				[{ text: " x: 1 }" }],
 			]);
 
-			expect(result.content).toEqual([
+			expect(contract(result.content)).toEqual([
 				{ type: "text", text: "{" },
 				{ type: "thinking", thinking: "plan", summary: true },
 				{ type: "text", text: " x: 1 }" },
@@ -717,7 +725,7 @@ describe("Google Gemini CLI alignment", () => {
 					rest ? [{ text: rest }] : [],
 				]);
 
-				expect(result.content).toEqual([
+				expect(contract(result.content)).toEqual([
 					{ type: "thinking", thinking: "plan", summary: true },
 					{ type: "text", text, textSignature: "U0lH" },
 				]);

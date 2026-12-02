@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
+- `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
+- Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Amazon Bedrock Mantle and Apple Foundation Models
+
 ### Added
 
-- Added Verda Inference provider: `/login verda` or `VERDA_INFERENCE_API_KEY`, with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017 ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan))
-- Local text counts now use Google’s published tokenizers for supported Gemini 2.0–3.5 models, Gemma 3 270M/1B/4B/12B/27B, and Gemma 4 E4B.
-- Gemini 4 Argon, Hydrogen, Carbon and Neon (and their effort variants) now count tokens with the local `gemini4` tokenizer, reconstructed from billed usage. `-fast` variants keep the existing fallback.
-- Local text counts for Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember and Glimmer, and Llama 4 now use the models' published tokenizers instead of the OpenAI fallback.
+- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+
+### Changed
+
+- Changed the default model for the google and google-vertex providers to gemini-4-neon
+- Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
 
 ### Fixed
 
@@ -17,10 +22,48 @@
 - Fixed ClinePass subscription `deepseek-v4.1-flash-1017` offering no thinking levels; it now exposes `low`/`high`/`max` and sends the selected `reasoning_effort` ([#16414](https://github.com/can1357/oh-my-pi/issues/16414), [#16417](https://github.com/can1357/oh-my-pi/pull/16417) by [@jhste102lab](https://github.com/jhste102lab))
 - Fixed OpenRouter `typesafe/jev-router` being classified as a judge model, which aborted startup for custom providers registering the OpenRouter roster on the `openrouter` chat API ([#15244](https://github.com/can1357/oh-my-pi/issues/15244))
 - Bundled intelligence scores and speeds now match the current catalog: rows that kept scores from an earlier intelligence index (such as OpenRouter's and Vercel AI Gateway's Claude Fable 5.1) take the current ones, and output speeds are filled again.
+- Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- Corrected cache-write pricing, output limits, and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4) ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- ai& models are named by their upstream model name instead of their description; the description shows in model details
+- Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))
+- GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and can use the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens))
+- OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`) are priced at OpenAI's long-context rates (2x input and cache, 1.5x output) above 272K input tokens; `gpt-6-astra-healthcare` no longer charges a long-context cache-write rate its card lacks
+- Web search from OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6-astra-healthcare`) runs on the healthcare model itself, so it searches the dedicated clinical index instead of the general web via `gpt-6-luna`
 
-- Fixed LiteLLM discovery inventing a generic effort ladder: models now offer exactly the levels a deployment declares in `model_info.reasoning_effort_levels`, and a declared `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353))
+## [19.4.1] - 2026-12-01
 
-- Fixed model catalog refreshes that temporarily hid available models and caused “Unknown model” errors: Codex models now stay available when ChatGPT’s model list is slow or fails, and Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
+### Breaking Changes
+
+- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now gets the generic `x-session-id` header with the conversation ID. Custom providers that point at `api.x.ai` send `x-grok-conv-id` only if they set `providerType: xai` or `compat.promptCacheSessionHeader`.
+
+### Added
+
+- `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header` and `session-header`) now accept any header name.
+
+### Changed
+
+- Gemini 4 Neon is now the default model for Google, Google Vertex and Google AI Ultra.
+
+### Fixed
+
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and use the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
+- Fixed Vercel AI Gateway model discovery returning no models when the configured base URL is empty or contains only whitespace. It now uses the default gateway URL in that case ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed Devin SWE-2.1 session cost estimates showing $0. They now use Devin's published price of $0.50 input and $2.50 output per million tokens through January 30, 2027, and its list price after that ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz)).
+- Removed Modular Cloud's retired `deepseek/deepseek-v4.1-flash` and `minimax/minimax-m3` models, which returned 404 errors when selected. DeepSeek V4.1 Flash is available as `deepseek/deepseek-v4.1-flash-1017` ([#21193](https://github.com/can1357/oh-my-pi/pull/21193) by [@tommyjtl](https://github.com/tommyjtl)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added the Verda Inference provider with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017. Sign in with `/login verda` or set `VERDA_INFERENCE_API_KEY` ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan)).
+- Local token counts now use each model's own published tokenizer instead of the OpenAI fallback. This covers Gemini 2.0–3.5, Gemma 3 (270M/1B/4B/12B/27B), Gemma 4 E4B, Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember, Glimmer and Llama 4. Gemini 4 Argon, Hydrogen, Carbon and Neon, including their effort variants, now use a local `gemini4` tokenizer. The `-fast` variants still use the fallback.
+
+### Fixed
+
+- Fixed LiteLLM models that are missing from LiteLLM's cost map losing native tool calling. With `tools.format: auto`, these models now keep receiving native `tools` ([#21061](https://github.com/can1357/oh-my-pi/issues/21061)).
+- Fixed LiteLLM models offering a generic set of reasoning effort levels. Models now offer only the levels declared in `model_info.reasoning_effort_levels`, and declaring `none` turns thinking off ([#11353](https://github.com/can1357/oh-my-pi/issues/11353)).
+- Fixed outdated intelligence scores and missing output speeds in the bundled catalog, such as Claude Fable 5.1 on OpenRouter and Vercel AI Gateway.
+- Fixed catalog refreshes that briefly hid available models and caused "Unknown model" errors. Codex models now stay available when ChatGPT's model list is slow or fails. Cursor variants, including long-context models, stay available when Cursor returns only its basic model list ([#20720](https://github.com/can1357/oh-my-pi/pull/20720) by [@lij113](https://github.com/lij113), [#16554](https://github.com/can1357/oh-my-pi/pull/16554) by [@gchai](https://github.com/gchai)).
 
 ## [19.3.0] - 2026-11-28
 
