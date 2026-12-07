@@ -6,6 +6,7 @@ import {
 	compact,
 	createCustomMessage,
 	DEFAULT_COMPACTION_SETTINGS,
+	defaultConvertToLlm,
 	NativeCompactionError,
 	prepareCompaction,
 	type SessionEntry,
@@ -29,7 +30,11 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
-import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	buildTransformedCodexRequestBody,
+	type OpenAICodexCompactionBody,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
 	AssistantMessage,
@@ -122,8 +127,26 @@ function userInput(text = "real user"): Record<string, unknown> {
 
 const INPUT = [userInput("hi")];
 
+/** A normal-turn body with top-level instructions, as the Responses serializer emits for proxies. */
+function turnBody(
+	model: Model,
+	input: unknown[],
+	instructions: string,
+	context?: { sessionId?: string; promptCacheKey?: string },
+): OpenAICodexCompactionBody {
+	const promptCacheKey = getOpenAIPromptCacheKey(context);
+	return {
+		model: model.id,
+		input,
+		instructions,
+		stream: true,
+		store: false,
+		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+	};
+}
+
 function v2Request(model: Model, context?: { sessionId?: string; promptCacheKey?: string }) {
-	return buildCompactionV2Request(model, [userInput()], "instructions", context);
+	return buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", context), context);
 }
 
 function sseResponse(events: Array<Record<string, unknown>>): Response {
@@ -242,7 +265,7 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 	await requestCompactionV2Streaming(
 		model,
 		apiKey,
-		buildCompactionV2Request(model, INPUT, "instructions"),
+		buildCompactionV2Request(model, turnBody(model, INPUT, "instructions")),
 		undefined,
 		{ fetch },
 	);
@@ -1089,6 +1112,97 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
+	test.each([
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline }) => {
+		const model = v2Model({ id, baseUrl, preferWebsockets: false });
+		const systemPrompt = ["base instructions", " ", "workspace instructions"];
+		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai.streamSimple(model, { systemPrompt, messages }, { apiKey: "test-key", fetch }).result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(v2.instructions).toBeUndefined();
+		if (inline) {
+			expect(main.instructions).toBeUndefined();
+			expect(main.input?.slice(0, 2)).toEqual([
+				{ role: "developer", content: systemPrompt[0] },
+				{ role: "developer", content: systemPrompt[2] },
+			]);
+			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
+		} else {
+			expect(main.instructions).toBe("base instructions\n\nworkspace instructions");
+			expect(v2.input?.[0]).toEqual({
+				type: "message",
+				role: "developer",
+				content: [{ type: "input_text", text: main.instructions }],
+				internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+			});
+		}
+	});
+
+	test("sends the Azure normal-turn prefix in V2 compaction", async () => {
+		const model = makeModel("azure-openai-responses", {
+			provider: "azure-openai",
+			baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+			remoteCompaction: V2_ON,
+		});
+		const systemPrompt = ["base instructions", "workspace instructions"];
+		const callId = "call_read_1|fc_read_1";
+		const messages = [
+			{ role: "user" as const, content: "Start the turn", timestamp: 1 },
+			assistantMsg(
+				[
+					{ type: "text", text: "Reading it." },
+					{ type: "toolCall", id: callId, name: "read", arguments: { path: "/tmp/x" } },
+				],
+				{ api: model.api, provider: model.provider, model: model.id, timestamp: 2 },
+			),
+			toolResultMsg(callId, [{ type: "text", text: "file body" }], { timestamp: 3 }),
+			{ role: "user" as const, content: "Continue", timestamp: 4 },
+		];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai
+			.streamSimple(model, { systemPrompt, messages }, { apiKey: "azure-key", fetch })
+			.result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "azure-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(main.input).toContainEqual(expect.objectContaining({ role: "assistant", status: "completed" }));
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(JSON.stringify(v2.input?.slice(0, main.input?.length))).toBe(JSON.stringify(main.input));
+	});
+
+	test("omits reasoning from Responses V2 compaction when thinking is Off", async () => {
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation(), v2Model(), { fetch, thinkingLevel: ThinkingLevel.Off });
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.body.reasoning).toBeUndefined();
+		expect(requests[0]!.body.include).toBeUndefined();
+	});
+
 	test("posts a compaction_trigger Responses stream and installs Codex-style replacement history", async () => {
 		const userItem = userInput();
 		const compactionItem = { type: "compaction", encrypted_content: "enc_123" };
@@ -1096,16 +1210,21 @@ describe("requestCompactionV2Streaming", () => {
 		const model = v2Model({
 			remoteCompaction: { ...V2_ON, v2Endpoint: "https://compact.example/v1/responses", model: "gpt-5-compact" },
 		});
+		const cache = { sessionId: "session-1", promptCacheKey: "cache-1" };
 		const request = buildCompactionV2Request(
 			model,
-			[
-				{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
-				userInput("<environment_context>\nrepo"),
-				userItem,
-				assistantItem,
-			],
-			"instructions",
-			{ sessionId: "session-1", promptCacheKey: "cache-1" },
+			turnBody(
+				model,
+				[
+					{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
+					userInput("<environment_context>\nrepo"),
+					userItem,
+					assistantItem,
+				],
+				"instructions",
+				cache,
+			),
+			cache,
 		);
 		const usage = {
 			input_tokens: 123,
@@ -1256,6 +1375,8 @@ describe("requestCompactionV2Streaming", () => {
 
 	test("negotiates Codex V2 compaction for an explicit Responses endpoint", async () => {
 		const model = makeModel<Api>("openai-responses", {
+			id: "gpt-6.2-sol",
+			baseUrl: "https://responses.example/v1",
 			remoteCompaction: {
 				...V2_ON,
 				api: "openai-codex-responses",
@@ -1264,12 +1385,21 @@ describe("requestCompactionV2Streaming", () => {
 		});
 		const { fetch, requests } = recordFetch();
 
-		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, v2Request(model), undefined, { fetch });
+		const promptCacheKey = "codex-override-thread";
+		const request = v2Request(model, { promptCacheKey });
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, { fetch });
 
 		const [{ headers, body }] = requests;
 		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
 		expect(headers.get("x-openai-internal-codex-residency")).toBe("us");
 		expect(body.client_metadata?.["x-codex-installation-id"]).toBe(TEST_INSTALLATION_ID);
+		expect(body.input?.[0]).toEqual({
+			id: `msg_${Bun.randomUUIDv5("instructions", Bun.randomUUIDv5(promptCacheKey, "oid"))}`,
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "instructions" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
 	});
 
 	test.each([
@@ -1340,7 +1470,9 @@ describe("Responses Lite remote compaction", () => {
 	}
 
 	function liteRequest(model: Model, sessionId?: string) {
-		return buildCompactionV2Request(model, INPUT, "compact instructions", { sessionId });
+		return buildCompactionV2Request(model, turnBody(model, INPUT, "compact instructions", { sessionId }), {
+			sessionId,
+		});
 	}
 
 	function expectCompactionTurn(value: unknown, implementation: string): Record<string, unknown> {
@@ -1964,6 +2096,101 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
+	test.each(["v1", "v2", "codex-v2"])(
+		"sends the live turn's transformed history and system prompt (%s)",
+		async protocol => {
+			const { streaming, model, preparation } = protocolCase(protocol);
+			const { fetch, requests } = recordFetch((_url, attempt) => {
+				const item = `history-${attempt}`;
+				return streaming ? compactionSse(item) : v1Response(item);
+			});
+			const reminder = "Today: 2026-12-06; current working directory: '/repo'.";
+			// Mirrors the host: request-time transforms add a reminder to the first plain user turn.
+			const buildProviderContext: SummaryOptions["buildProviderContext"] = async (summarized, retained) => {
+				const messages = defaultConvertToLlm(summarized);
+				const first = messages.findIndex(message => message.role === "user" && !message.providerPayload);
+				const target = messages[first] as UserMessage;
+				messages[first] = { ...target, content: `${reminder}\n${String(target.content)}` };
+				expect(retained).toHaveLength(0);
+				return { systemPrompt: ["LIVE SYSTEM"], messages, tools: [] };
+			};
+
+			const first = await runCompact(preparation, model, { fetch, buildProviderContext });
+			await runCompact(
+				{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+				model,
+				{ fetch, buildProviderContext },
+			);
+
+			for (const request of requests) {
+				// V2 carries the instructions in `input`; V1 in `instructions`.
+				const body = JSON.stringify(request.body);
+				expect(body).toContain("LIVE SYSTEM");
+				expect(body.match(/current working directory/g)).toHaveLength(1);
+			}
+			// The replacement history rides in the live summary, never twice.
+			expect(JSON.stringify(requests[1]?.body.input).match(/history-1/g)).toHaveLength(1);
+		},
+	);
+
+	test("sends V2 tools without forcing a tool choice an ordinary turn leaves unset", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
+
+		await runCompact(preparation, model, { fetch, tools } as SummaryOptions);
+
+		expect(requests[0]?.body.tools).toHaveLength(1);
+		expect(requests[0]?.body).not.toHaveProperty("tool_choice");
+	});
+
+	test("replays saved V2 history without the compaction item's output id", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			compactionSse({ type: "compaction", id: `cmp_${attempt}`, encrypted_content: `enc-${attempt}` }),
+		);
+
+		const first = await runCompact(preparation, model, { fetch });
+		await runCompact(
+			{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+			model,
+			{ fetch },
+		);
+
+		const replayed = requests[1]?.body.input?.find(item => item.encrypted_content === "enc-1");
+		expect(replayed).toMatchObject({ type: "compaction", encrypted_content: "enc-1" });
+		expect(replayed).not.toHaveProperty("id");
+	});
+
+	test("falls back from V2 to V1 when the host cannot build the live context", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		let calls = 0;
+		const buildProviderContext: SummaryOptions["buildProviderContext"] = async summarized => {
+			if (++calls === 1) throw new Error("live context unavailable");
+			return { systemPrompt: ["LIVE SYSTEM"], messages: defaultConvertToLlm(summarized), tools: [] };
+		};
+
+		await runCompact(preparation, model, { fetch, buildProviderContext });
+
+		expect(pathnames(requests)).toEqual(["/v1/responses/compact"]);
+	});
+
+	test("reports a live context failure as a native compaction failure", async () => {
+		const { model, preparation } = protocolCase("v1");
+		const { fetch, requests } = recordFetch();
+
+		const result = runCompact(preparation, model, {
+			fetch,
+			buildProviderContext: async () => {
+				throw new Error("live context unavailable");
+			},
+		});
+
+		await expect(result).rejects.toBeInstanceOf(NativeCompactionError);
+		expect(requests).toHaveLength(0);
+	});
+
 	test.each(["v1", "v2"])("does not dispatch a native request that cannot fit the window (%s)", async protocol => {
 		const { model, preparation } = protocolCase(
 			protocol,
@@ -2122,6 +2349,24 @@ describe("compact() remote compaction", () => {
 		expect(retained).not.toContain("attached file note");
 	});
 
+	test("ignores whitespace-only prompt blocks when sizing inline V2 compaction instructions", async () => {
+		const preparation = v2Preparation({ recentMessages: [] });
+		const model = v2Model({ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", contextWindow: 1_024 });
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(preparation, model, {
+			fetch,
+			remoteSystemPrompt: ["base instructions", "\t \n".repeat(2_048), "workspace instructions"],
+		});
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.body.input?.slice(0, 2)).toEqual([
+			{ role: "developer", content: "base instructions" },
+			{ role: "developer", content: "workspace instructions" },
+		]);
+		expect(requests[0]?.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+	});
+
 	test("rewrites an oversized trailing tool output before V2 streaming compaction", async () => {
 		const preparation = v2Preparation({
 			messagesToSummarize: [
@@ -2247,11 +2492,12 @@ describe("compact() remote compaction", () => {
 	});
 
 	test.each([
-		{ v2Status: 400, causeStatus: 400, authFailed: false },
-		{ v2Status: 401, causeStatus: 401, authFailed: true },
+		// `transportRetried` follows the reported failure: the retrying V2 stream, or the single-shot V1 fetch.
+		{ v2Status: 400, causeStatus: 400, authFailed: false, transportRetried: true },
+		{ v2Status: 401, causeStatus: 401, authFailed: true, transportRetried: false },
 	])(
 		"reports the V2 failure ($v2Status) when the V1 fallback fails authentication",
-		async ({ v2Status, causeStatus, authFailed }) => {
+		async ({ v2Status, causeStatus, authFailed, transportRetried }) => {
 			const { fetch, requests } = recordFetch(
 				v2Fails(v2Status, () => new Response("authentication failed", { status: 401, statusText: "Unauthorized" })),
 			);
@@ -2260,7 +2506,7 @@ describe("compact() remote compaction", () => {
 
 			expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
 			expect(error).toBeInstanceOf(NativeCompactionError);
-			expect(error).toMatchObject({ cause: { status: causeStatus } });
+			expect(error).toMatchObject({ cause: { status: causeStatus }, transportRetried });
 			expect(AIError.is(AIError.classify(error), AIError.Flag.AuthFailed)).toBe(authFailed);
 		},
 	);
