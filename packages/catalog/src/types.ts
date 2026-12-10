@@ -110,6 +110,7 @@ export const IMAGE_GENERATION_APIS = [
 	"openai-responses",
 	"openai-codex-responses",
 	"factory-droid-agent",
+	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
 
@@ -309,6 +310,12 @@ export interface Usage {
 	 * token, and on transcripts recorded before the frame was read.
 	 */
 	aiuMissing?: boolean;
+	/**
+	 * Set when the provider finished without reporting token counts: the counts, `totalTokens` and `cost` are
+	 * unknown, not zero. `contextTokens` and `credits` may still be reported. Absent on calls that failed before
+	 * producing or billing anything.
+	 */
+	tokensMissing?: boolean;
 	cost: {
 		input: number;
 		output: number;
@@ -669,6 +676,8 @@ export interface OpenAICompat {
 	nativeKimiK3Reasoning?: boolean;
 	/** GLM-5.2 accepts Z.ai's `reasoning_effort` dialect alongside binary thinking. */
 	zaiReasoningEffortDialect?: boolean;
+	/** Send `thinking.clear_thinking: false` so Z.ai keeps earlier assistant reasoning in context. */
+	zaiPreservedThinking?: boolean;
 	/** Clamp the requested max output tokens to the model's advertised ceiling. */
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
@@ -1094,6 +1103,13 @@ export interface ResolvedOpenAISharedCompat {
 	 * after a function response with an empty `MALFORMED_RESPONSE`.
 	 */
 	foldUserAfterToolResult: boolean;
+	/**
+	 * Pre-wrap tool result text in a JSON object string (`{"output":…}` /
+	 * `{"error":…}`). Rule-owned: OpenRouter translates raw string tool outputs
+	 * into Gemini's `functionResponse.response` Struct with a loose parser that
+	 * extracts `{…}`, `}…{`, JSONL, and `k: "v"` fragments and drops surrounding text.
+	 */
+	wrapToolResultJson: boolean;
 	/**
 	 * Replay each call of a multi-call assistant turn as its own assistant
 	 * message followed by its result. Rule-owned: vLLM's Llama 3 chat templates
@@ -1530,6 +1546,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-responses"
 	| "azure-openai-responses"
 	| "openai-codex-responses"
+	| "openai-images"
 	? OpenAICompat
 	: TApi extends "anthropic-messages"
 		? AnthropicCompat
@@ -1548,19 +1565,22 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
 	: TApi extends "openai-completions"
 		? ResolvedOpenAICompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? ResolvedOpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? ResolvedAnthropicCompat
-				: TApi extends "bedrock-converse-stream"
-					? ResolvedBedrockCompat
-					: TApi extends "devin-agent"
-						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-gemini-cli" | "google-vertex"
-							? ResolvedGoogleCompat
-							: TApi extends "ollama-chat"
-								? ResolvedOllamaCompat
-								: undefined;
+		: // Image rows carry compat only when they configure `extraBody`.
+			TApi extends "openai-images"
+			? ResolvedOpenAICompat | undefined
+			: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
+				? ResolvedOpenAIResponsesCompat
+				: TApi extends "anthropic-messages"
+					? ResolvedAnthropicCompat
+					: TApi extends "bedrock-converse-stream"
+						? ResolvedBedrockCompat
+						: TApi extends "devin-agent"
+							? ResolvedDevinCompat
+							: TApi extends "google-generative-ai" | "google-gemini-cli" | "google-vertex"
+								? ResolvedGoogleCompat
+								: TApi extends "ollama-chat"
+									? ResolvedOllamaCompat
+									: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name
@@ -1948,7 +1968,10 @@ export interface Model<TApi extends Api = Api> {
 	transport?: "pi-native";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
-	/** Codex Responses Lite transport: send the lite marker and carry instructions/tools as input items (mirrors codex-rs `use_responses_lite`). */
+	/**
+	 * Codex discovery's `use_responses_lite` (codex-rs sends Responses Lite for these models).
+	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
+	 */
 	useResponsesLite?: boolean;
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery

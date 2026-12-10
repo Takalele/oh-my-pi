@@ -15,9 +15,14 @@ export function createForeignSessionStore(source: ForeignSessionSource): Foreign
 	return new CodexSessionStore();
 }
 
+const FOREIGN_SOURCE_NAMES: Record<ForeignSessionSource, string> = {
+	claude: "Claude",
+	codex: "Codex",
+};
+
 /** Display name for a supported foreign session source. */
 export function foreignSessionSourceName(source: ForeignSessionSource): string {
-	return source === "claude" ? "Claude" : "Codex";
+	return FOREIGN_SOURCE_NAMES[source];
 }
 
 /** Convert lightweight foreign metadata for the existing session picker. */
@@ -37,6 +42,20 @@ export function foreignSessionInfoToSessionInfo(info: ForeignSessionInfo): Sessi
 	};
 }
 
+/** Record where a conversation came from before saving the copy. */
+export function recordForeignSessionImport(
+	manager: SessionManager,
+	info: Pick<ForeignSessionInfo, "source" | "id" | "path" | "forkedFrom"> & { cwd?: string },
+): void {
+	manager.appendCustomEntry("foreign_session_import", {
+		source: info.source,
+		sourceId: info.id,
+		sourcePath: info.path,
+		...(info.cwd === undefined ? {} : { sourceCwd: info.cwd }),
+		...(info.forkedFrom ? { sourceForkedFrom: info.forkedFrom } : {}),
+	});
+}
+
 /** Import and persist one foreign session under a fresh OMP session identity. */
 export async function persistForeignSession(
 	store: ForeignSessionStore,
@@ -44,12 +63,7 @@ export async function persistForeignSession(
 	options?: { fallbackCwd?: string; sessionDir?: string; suppressBreadcrumb?: boolean },
 ): Promise<SessionManager> {
 	const imported = await store.load(info);
-	imported.appendCustomEntry("foreign_session_import", {
-		source: info.source,
-		sourceId: info.id,
-		sourcePath: info.path,
-		sourceCwd: info.cwd,
-	});
+	recordForeignSessionImport(imported, info);
 	if (options?.fallbackCwd && !(await directoryExists(imported.getCwd()))) {
 		await imported.moveTo(options.fallbackCwd);
 	}

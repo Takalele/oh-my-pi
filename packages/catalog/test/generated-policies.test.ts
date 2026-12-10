@@ -626,6 +626,14 @@ describe("applyPricingPeerFallback", () => {
 			flashCost,
 		]);
 	});
+	it("prices Google AI Ultra plan rows at Gemini API list prices", () => {
+		const neonCost = card(3, 15, 0.15);
+		const [, plan] = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("gemini-4-neon", "google-interactions", "google-ai-ultra"),
+		]);
+		expect(plan.cost).toEqual(neonCost);
+	});
 });
 
 describe("applyCatalogScores", () => {

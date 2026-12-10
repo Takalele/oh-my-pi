@@ -27,6 +27,8 @@ export interface ForeignSessionInfo {
 	readonly modified: Date;
 	readonly messageCount?: number;
 	readonly firstMessage?: string;
+	/** Source conversation this one was forked from, when the source records it. */
+	readonly forkedFrom?: string;
 }
 
 /** Lists and converts sessions owned by another coding agent. */
