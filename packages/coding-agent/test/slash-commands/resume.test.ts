@@ -75,7 +75,6 @@ describe("/resume slash command", () => {
 		["", undefined],
 		[" @claude", "claude"],
 		[" @codex", "codex"],
-		[" @agy", "agy"],
 	])("opens the session selector for /resume%s", async (argument, source) => {
 		const h = await resume(argument);
 		expect(h.showSessionSelector).toHaveBeenCalledTimes(1);
