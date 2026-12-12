@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity child processes no longer inherit unrelated provider credentials from the environment.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

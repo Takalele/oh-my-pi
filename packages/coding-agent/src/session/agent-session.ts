@@ -96,7 +96,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { isInteractiveOnly, resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -13918,6 +13918,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#titleRefreshEnabled(trigger: SessionNameTrigger): boolean {
+		if (isInteractiveOnly(this.model)) return false;
 		if (trigger === "replan") return cfgTitleRefreshOnReplan.get(this.settings);
 		return this.#autoTitle && cfgTitleRefreshAfterPrompts.get(this.settings) > 0;
 	}
@@ -13949,6 +13950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#noteTitleInput(message: AgentMessage): void {
 		if (!this.#autoTitle || this.sessionName || $env.PI_NO_TITLE) return;
+		if (isInteractiveOnly(this.model)) return;
 		const text = operatorTitleText(message);
 		if (!text) return;
 		const sessionId = this.sessionManager.getSessionId();

@@ -228,6 +228,12 @@ describe("ComposerPredictionController", () => {
 		}
 	});
 
+	it("does not start an Antigravity ACP agent for a composer prediction", () => {
+		const { controller, turns } = harness({ model: { ...MODEL, api: "antigravity-acp" } });
+		controller.request();
+		expect(turns).toHaveLength(0);
+	});
+
 	it("does not request while disabled, drafted, compacting, or viewing a subagent", () => {
 		const blocked = [
 			harness({ enabled: false }),

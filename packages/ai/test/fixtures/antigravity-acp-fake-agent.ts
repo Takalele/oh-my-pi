@@ -58,7 +58,9 @@ const configOptions = (currentModel: string, currentLevel: string) => [
 
 let currentModel = "gemini-3.7-flash-high";
 let currentLevel = "high";
-let promptResolver: ((stopReason: string) => void) | undefined;
+let currentModeId = mode === "mode-error" ? "yolo" : "default";
+let promptCount = 0;
+let pendingId: number | string | undefined;
 
 async function main(): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin });
@@ -68,10 +70,22 @@ async function main(): Promise<void> {
 			id?: number | string;
 			method?: string;
 			params?: Record<string, unknown>;
+			result?: { outcome?: { outcome: string; optionId?: string } };
 		};
+		if (msg.id === "exit-barrier") process.exit(1);
+		if (msg.id === "approval" && pendingId !== undefined) {
+			const answer = msg.result?.outcome;
+			const denied = mode === "permission" ? answer?.optionId === "deny" : answer?.outcome === "cancelled";
+			if (denied) respond(pendingId, { stopReason: "end_turn" });
+			else fail(pendingId, -32000, "Unexpected permission response");
+			pendingId = undefined;
+			continue;
+		}
 		if (!msg.method) continue;
 		if (msg.method === "session/cancel") {
-			promptResolver?.("cancelled");
+			if (mode === "abort-exit") process.exit(1);
+			if (pendingId !== undefined) respond(pendingId, { stopReason: "cancelled" });
+			pendingId = undefined;
 			continue;
 		}
 		if (msg.id === undefined) continue;
@@ -81,11 +95,16 @@ async function main(): Promise<void> {
 				respond(id, {
 					protocolVersion: 1,
 					agentInfo: { name: "fake-agy", version: "1.4.5" },
-					authMethods: [{ id: "oauth-personal", name: "Google sign-in" }],
+					authMethods:
+						mode === "other-auth"
+							? [{ id: "vertex", name: "Vertex" }]
+							: [{ id: "oauth-personal", name: "Google sign-in" }],
 				});
 				break;
 			case "authenticate":
-				if (mode === "signed-out") {
+				if (params.methodId !== "oauth-personal") {
+					fail(id, -32000, "Unexpected auth method");
+				} else if (mode === "signed-out") {
 					process.stdout.write(`Open the following link to authenticate the ACP server: ${AUTH_URL}\n`);
 					fail(id, -32000, "Authentication required");
 				} else {
@@ -95,15 +114,18 @@ async function main(): Promise<void> {
 			case "session/new":
 				respond(id, {
 					sessionId: "sess-fake-1",
-					modes: {
-						currentModeId: "default",
-						availableModes: [
-							{ id: "default", name: "Default" },
-							{ id: "auto_edit", name: "Auto accept edits" },
-							{ id: "yolo", name: "YOLO" },
-						],
-					},
-					configOptions: configOptions(currentModel, currentLevel),
+					modes:
+						mode === "no-modes"
+							? undefined
+							: {
+									currentModeId,
+									availableModes: [
+										{ id: "default", name: "Default" },
+										{ id: "auto_edit", name: "Auto accept edits" },
+										{ id: "yolo", name: "YOLO" },
+									],
+								},
+					configOptions: mode === "no-config" ? [] : configOptions(currentModel, currentLevel),
 				});
 				break;
 			case "session/set_config_option": {
@@ -115,6 +137,11 @@ async function main(): Promise<void> {
 				break;
 			}
 			case "session/set_mode":
+				if (mode === "mode-error") {
+					fail(id, -32000, "Cannot change mode");
+					break;
+				}
+				currentModeId = String(params.modeId);
 				respond(id, {});
 				break;
 			case "session/request_permission":
@@ -123,17 +150,49 @@ async function main(): Promise<void> {
 				break;
 			case "session/prompt": {
 				const sessionId = String(params.sessionId ?? "");
+				promptCount++;
+				if (mode === "permission" || mode === "allow-only") {
+					pendingId = id;
+					const options = [{ kind: "allow_once", optionId: "allow", name: "Allow" }];
+					if (mode === "permission") options.push({ kind: "reject_once", optionId: "deny", name: "Reject" });
+					out({
+						jsonrpc: "2.0",
+						id: "approval",
+						method: "session/request_permission",
+						params: { sessionId, toolCall: { toolCallId: "tc-permission", title: "Edit?" }, options },
+					});
+					break;
+				}
+				if (mode === "prompt-error" || mode === "exit" || mode === "abort-exit") {
+					notify("session/update", {
+						sessionId,
+						update: {
+							sessionUpdate: "tool_call",
+							toolCallId: "tc-open",
+							kind: "edit",
+							title: "Editing",
+							status: "in_progress",
+						},
+					});
+					if (mode === "prompt-error") fail(id, -32000, "Prompt failed");
+					if (mode === "exit") {
+						// Wait for the client to read the preceding update before simulating a crash.
+						out({
+							jsonrpc: "2.0",
+							id: "exit-barrier",
+							method: "session/request_permission",
+							params: { sessionId, toolCall: { toolCallId: "tc-open" }, options: [] },
+						});
+					}
+					break;
+				}
 				if (mode === "cancel") {
 					notify("session/update", {
 						sessionId,
 						update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "starting" } },
 					});
-					const stopReason = await new Promise<string>(resolve => {
-						promptResolver = resolve;
-						setTimeout(() => resolve("end_turn"), 3000);
-					});
-					respond(id, { stopReason });
-					if (stopReason === "cancelled") setTimeout(() => process.exit(0), 50);
+					// Keep reading stdin while the request is pending so cancel can actually arrive.
+					pendingId = id;
 					break;
 				}
 				if (mode === "denied") {
@@ -250,7 +309,10 @@ async function main(): Promise<void> {
 						sessionId,
 						update: {
 							sessionUpdate: "agent_message_chunk",
-							content: { type: "text", text: `PROMPT_ECHO_START\n${echoed}\nPROMPT_ECHO_END` },
+							content: {
+								type: "text",
+								text: `turn=${promptCount};mode=${currentModeId}\nPROMPT_ECHO_START\n${echoed}\nPROMPT_ECHO_END`,
+							},
 						},
 					});
 				}

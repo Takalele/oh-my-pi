@@ -775,6 +775,36 @@ describe("date-cwd reminder on the provider wire", () => {
 		return { contexts, open, sent: () => contexts.map(context => wire(context.messages)) };
 	}
 
+	it("keeps Antigravity ACP user blocks intact without journaling or replaying host reminders", async () => {
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
+		const { contexts, open } = await wireHarness(tempDir, finish);
+		const session = await open();
+		const { agent } = session;
+		const original = agent.state.model!;
+		const acp: Model = { ...original, api: "antigravity-acp" };
+		agent.setModel(acp);
+		agent.streamFn = (_model, context) => {
+			contexts.push(context);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => pushDone(stream));
+			return stream;
+		};
+
+		const text = prefixed(D14, "Explain this literal reminder", "/example");
+		await session.sendUserMessage(text);
+		const users = contexts[0]!.messages.filter(message => message.role === "user");
+		expect(users.map(message => message.content)).toEqual([[{ type: "text", text }]]);
+		expect(createSessionDateCwdReminderJournal(session.sessionManager).load()).toEqual([]);
+
+		// A model switch can leave a cached placement for the same history.
+		agent.setModel(original);
+		const normal = await agent.buildSideRequestContext(users);
+		expect(JSON.stringify(normal.messages[0]!.content)).toContain(normalizePromptPath(tempDir.path()));
+		agent.setModel(acp);
+		const history = [...users, ai("ok"), user("next", Date.now())];
+		expect((await agent.buildSideRequestContext(history)).messages).toEqual(history);
+	});
+
 	it("keeps the date/cwd out of the system prompt and pins the reminder to the first user turn across requests", async () => {
 		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
 		const { contexts, open } = await wireHarness(tempDir, finish, "http://127.0.0.1:8080/v1");

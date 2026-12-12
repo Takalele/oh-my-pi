@@ -59,6 +59,94 @@ function useFakeAgent(mode?: string): void {
 }
 
 describe("antigravity-acp provider", () => {
+	it("rejects overlapping starts and ignores close from a replaced session", async () => {
+		useFakeAgent();
+		const sessions = new Map<string, ProviderSessionState>();
+		const options = { cwd: configDir, providerSessionState: sessions };
+		const first = streamAntigravityAcp(model, context, options);
+		const stale = [...sessions.values()][0];
+		const overlap = await streamAntigravityAcp(model, context, options).result();
+		expect(overlap.errorMessage).toContain("turn in progress");
+		expect((await first.result()).stopReason).toBe("stop");
+		stale.close();
+		const next = streamAntigravityAcp(model, context, options);
+		stale.close();
+		expect((await next.result()).stopReason).toBe("stop");
+		expect(sessions.size).toBe(1);
+		for (const state of sessions.values()) state.close();
+	});
+
+	it("aborts before startup and while startup is pending without sending a prompt", async () => {
+		useFakeAgent();
+		for (const preAborted of [true, false]) {
+			const sessions = new Map<string, ProviderSessionState>();
+			const controller = new AbortController();
+			if (preAborted) controller.abort();
+			const stream = streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				providerSessionState: sessions,
+				signal: controller.signal,
+			});
+			controller.abort();
+			expect(await stream.result()).toMatchObject({ stopReason: "aborted", content: [] });
+			expect(sessions.size).toBe(0);
+		}
+	});
+
+	for (const mode of ["prompt-error", "exit", "abort-exit"]) {
+		it(`pairs unfinished calls once before the terminal event on ${mode}`, async () => {
+			useFakeAgent(mode);
+			const sessions = new Map<string, ProviderSessionState>();
+			const controller = new AbortController();
+			const results: ToolResultMessage[] = [];
+			const events: string[] = [];
+			const stream = streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				providerSessionState: sessions,
+				signal: controller.signal,
+				cursorOnToolResult: result => {
+					results.push(result);
+					return result;
+				},
+			});
+			for await (const event of stream) {
+				events.push(event.type);
+				if (mode === "abort-exit" && event.type === "toolcall_start") controller.abort();
+			}
+			expect((await stream.result()).stopReason).toBe(mode === "abort-exit" ? "aborted" : "error");
+			expect(events).toEqual(["start", "toolcall_start", "toolcall_end", "error"]);
+			expect(results).toEqual([expect.objectContaining({ toolCallId: "tc-open", isError: true })]);
+			expect(sessions.size).toBe(0);
+		});
+	}
+
+	for (const mode of ["no-modes", "mode-error"]) {
+		it(`fails closed before prompting on ${mode}`, async () => {
+			useFakeAgent(mode);
+			const sessions = new Map<string, ProviderSessionState>();
+			const result = await streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				providerSessionState: sessions,
+			}).result();
+			expect(result.errorMessage).toContain("permission mode");
+			expect(result.content).toEqual([]);
+			expect(sessions.size).toBe(0);
+		});
+	}
+
+	for (const mode of ["other-auth", "permission", "allow-only"]) {
+		it(`uses only personal auth and never grants agent permission: ${mode}`, async () => {
+			useFakeAgent(mode);
+			const sessions = new Map<string, ProviderSessionState>();
+			const result = await streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				providerSessionState: sessions,
+			}).result();
+			for (const state of sessions.values()) state.close();
+			expect(result.stopReason).toBe("stop");
+		});
+	}
+
 	it("mirrors an agent tool call as a resolved toolCall block with a paired result", async () => {
 		useFakeAgent();
 		const sessions = new Map<string, ProviderSessionState>();
@@ -218,6 +306,7 @@ describe("antigravity-acp provider", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("/login antigravity");
 		expect(result.errorMessage).toContain("accounts.google.com/o/oauth2");
+		expect(sessions.size).toBe(0);
 	});
 
 	it("exact model id is selected when the agent lists it", async () => {
@@ -258,7 +347,7 @@ describe("antigravity-acp provider", () => {
 	});
 
 	it("replays this provider's own history but omits foreign-model assistant turns", async () => {
-		useFakeAgent();
+		useFakeAgent("no-config");
 		process.env.ANTIGRAVITY_FAKE_PROMPT_ECHO = "1";
 		const emptyUsage = {
 			input: 0,
@@ -300,6 +389,7 @@ describe("antigravity-acp provider", () => {
 			{
 				cwd: configDir,
 				sessionId: "omp-session-replay",
+				permissionMode: "auto_edit",
 				providerSessionState: sessions,
 			},
 		).result();
@@ -313,6 +403,16 @@ describe("antigravity-acp provider", () => {
 		expect(echoed).toContain("Assistant: earlier antigravity answer");
 		// …but a foreign model's assistant output never reaches the agent.
 		expect(echoed).not.toContain("foreign model answer");
+		expect(echoed).toContain("turn=1;mode=auto_edit");
+		const warm = await streamAntigravityAcp(
+			model,
+			{
+				messages: [...messages, result, { role: "user", content: "follow up", timestamp: 6 }],
+			},
+			{ cwd: configDir, sessionId: "omp-session-replay", providerSessionState: sessions },
+		).result();
+		const second = warm.content.find(block => block.type === "text");
+		expect(second?.text).toBe("turn=2;mode=default\nPROMPT_ECHO_START\nfollow up\nPROMPT_ECHO_END");
 		for (const state of sessions.values()) state.close();
 		sessions.clear();
 	});
@@ -329,6 +429,7 @@ describe("antigravity-acp provider", () => {
 		}).result();
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("unavailable for this Google account");
+		expect(sessions.size).toBe(0);
 	});
 
 	it("caller abort cancels the prompt and ends the stream aborted", async () => {

@@ -14,18 +14,15 @@
  * already performed the side effect; running it again would double-apply it).
  * The paired `toolResult` message is built from the update's `rawOutput` and
  * routed through `onToolResult`, exactly like Cursor's exec results.
- * Permission elicits are auto-answered `allow_once` because the
- * AI layer has no approval UI; the binary's own mode setting (default /
- * auto_edit / yolo) is the intended control surface.
+ * StreamOptions has no interactive approval hook. Reject permission requests;
+ * never infer consent from the agent's mode.
  */
 import {
 	getAntigravityAcpInstall,
 	ensureAntigravityProfile,
 	connectAntigravityAcp,
-	killAntigravityAcpProcess,
 	parseAntigravityAcpAuthUrl,
 	type AntigravityAcpConnection,
-	type AntigravityAcpInstall,
 } from "@oh-my-pi/pi-utils/antigravity";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import type { Client, ContentBlock, SessionConfigOption, SessionUpdate, ToolCallUpdate } from "@oh-my-pi/pi-utils/acp";
@@ -59,11 +56,7 @@ export interface AntigravityAcpOptions extends StreamOptions {
 	cwd?: string;
 	reasoning?: Effort;
 	disableReasoning?: boolean;
-	/**
-	 * Maps onto the binary's advertised session modes. Unset keeps the
-	 * server's current mode; approvals that still arrive are auto-allowed
-	 * once (see file header).
-	 */
+	/** Unset restores default, including after a more permissive turn. */
 	permissionMode?: AntigravityPermissionMode;
 	/**
 	 * Pairs each mirrored toolCall block with its synthesized toolResult —
@@ -90,19 +83,20 @@ interface AntigravityAcpStreamState {
 /** One live ACP session bound to one omp chat session. */
 interface AntigravityAcpSession {
 	connection: AntigravityAcpConnection;
-	install: AntigravityAcpInstall;
+	closed: boolean;
 	sessionId: string;
-	cwd: string;
 	configOptions: SessionConfigOption[];
 	/** Last wire model id selected through `configOptions`. */
 	selectedModelId?: string;
 	/** Mode id currently set, when the agent advertises modes. */
 	currentModeId?: string;
+	modeIds: string[];
 	/** Latest usage_update snapshot (`used` tokens), fallback when the prompt response omits usage. */
 	lastUsedTokens?: number;
 	/** Turn currently streaming; session/update notifications route to it. */
 	activeTurn?: AntigravityAcpTurn;
-	starting?: Promise<void>;
+	/** Exclusive owner from before spawn through prompt settlement. */
+	onClose?: (error: Error) => void;
 	close(): void;
 }
 
@@ -117,15 +111,11 @@ interface AntigravityAcpTurn {
 	 * that echo would show a card for a call that may never run; the
 	 * execution frames that follow create the block and inherit its diff.
 	 * Auto-approved runs execute under a DIFFERENT id (`<session>:N`) with
-	 * no diff/rawInput on their frames, so echoes are additionally indexed
-	 * by kind+target (command line or path) and seed those cards instead.
-	 * `echoIds` remembers every echoed id: a terminal frame for an id whose
-	 * call was mirrored under another id (or denied) must not open a second
-	 * card.
+	 * no diff/rawInput on their frames. Match by kind+target only when a
+	 * single pending id qualifies. Retired ids suppress late tombstones.
 	 */
 	pendingFrames: Map<string, ToolFrame>;
-	pendingByTarget: Map<string, ToolFrame>;
-	echoIds: Set<string>;
+	retiredEchoIds: Set<string>;
 	/** Pairs each mirrored block with a synthesized toolResult (Cursor-exec path). */
 	onToolResult?: CursorToolResultHandler;
 	onUpdate(update: SessionUpdate): void;
@@ -152,26 +142,29 @@ function createProviderSession(
 	cwd: string,
 	sessionId: string | undefined,
 ): AntigravityAcpSession {
+	const key = antigravityAcpProviderSessionStateKey(cwd, sessionId);
 	const session: AntigravityAcpSession = {
 		connection: undefined as unknown as AntigravityAcpConnection,
-		install: undefined as unknown as AntigravityAcpInstall,
+		closed: false,
+		modeIds: [],
 		sessionId: "",
-		cwd,
 		configOptions: [],
 		close() {
+			if (session.closed) return;
+			session.closed = true;
+			if (providerSessionState.get(key) === session) providerSessionState.delete(key);
+			session.onClose?.(new Error("The Antigravity server process exited or closed mid-turn."));
 			killProviderSession(session);
-			const key = antigravityAcpProviderSessionStateKey(cwd, sessionId);
-			providerSessionState.delete(key);
 		},
 	};
-	providerSessionState.set(antigravityAcpProviderSessionStateKey(cwd, sessionId), session);
+	providerSessionState.set(key, session);
 	return session;
 }
 
 function killProviderSession(session: AntigravityAcpSession): void {
 	session.activeTurn = undefined;
 	try {
-		if (session.connection?.child) killAntigravityAcpProcess(session.connection.child);
+		session.connection?.kill();
 	} catch (error) {
 		logger.debug("Antigravity ACP kill failed", {
 			reason: error instanceof Error ? error.message : String(error),
@@ -182,6 +175,7 @@ function killProviderSession(session: AntigravityAcpSession): void {
 /** True when the live process/transport is unusable and must be rebuilt. */
 function sessionAlive(session: AntigravityAcpSession): boolean {
 	return (
+		!session.closed &&
 		session.connection?.child !== undefined &&
 		session.connection.child.exitCode === null &&
 		session.connection.connection.signal.aborted === false &&
@@ -201,9 +195,10 @@ export const streamAntigravityAcp: StreamFunction<"antigravity-acp"> = (
 
 	void runAntigravityAcpTurn(model, context, options, state).catch(error => {
 		if (!stream.done) {
-			output.stopReason = "error";
-			output.errorMessage = antigravityAcpErrorText(error);
-			stream.push({ type: "error", reason: "error", error: output });
+			const reason = options.signal?.aborted ? "aborted" : "error";
+			output.stopReason = reason;
+			if (reason === "error") output.errorMessage = antigravityAcpErrorText(error);
+			stream.push({ type: "error", reason, error: output });
 		}
 	});
 
@@ -216,73 +211,66 @@ async function runAntigravityAcpTurn(
 	options: AntigravityAcpOptions,
 	state: AntigravityAcpStreamState,
 ): Promise<void> {
+	const abort = options.signal;
+	abort?.throwIfAborted();
 	const cwd = options.cwd ?? process.cwd();
 	const pool = options.providerSessionState;
-	let session = pool ? getProviderSession(pool, cwd, options.sessionId) : undefined;
-	if (session && sessionAlive(session) === false) {
-		session.close();
-		session = undefined;
+	if (!pool) {
+		throw new AIError.ConfigurationError(
+			"Antigravity requires session-scoped provider state (providerSessionState).",
+		);
 	}
-	if (!session) {
-		if (!pool) {
-			// No session pool: a per-request process would churn a full Google
-			// sign-in handshake per turn; require the caller to own session state.
-			throw new AIError.ConfigurationError(
-				"Antigravity requires session-scoped provider state (providerSessionState).",
-			);
-		}
-		session = createProviderSession(pool, cwd, options.sessionId);
-	}
-	if (!session.starting) {
-		const starting = session;
-		session.starting = startAntigravityAcpSession(starting, cwd).finally(() => {
-			starting.starting = undefined;
-		});
-	}
-	await session.starting;
-	if (!sessionAlive(session)) throw new AIError.ConfigurationError("Antigravity ACP session could not start.");
-
-	await applySessionConfig(session, model, options);
-
-	const prompt = buildPromptBlocks(model, context, session);
-	const turn = createTurn(state, session, options);
-	session.activeTurn = turn;
-
-	const abort = options.signal;
+	const existing = getProviderSession(pool, cwd, options.sessionId);
+	if (existing?.onClose) throw new AIError.ConfigurationError("Antigravity already has a turn in progress.");
+	const cold = !existing || !sessionAlive(existing);
+	if (cold) existing?.close();
+	const live = cold ? createProviderSession(pool, cwd, options.sessionId) : existing;
+	const closed = Promise.withResolvers<never>();
+	live.onClose = closed.reject;
+	let turn: AntigravityAcpTurn | undefined;
 	let cancelTimer: NodeJS.Timeout | undefined;
-	const live = session;
 	const onAbort = (): void => {
+		if (!turn) {
+			live.close();
+			return;
+		}
 		// ACP cancel first: the agent finishes its current step and answers the
 		// prompt with stopReason "cancelled". The kill is the backstop.
 		live.connection.connection.cancel({ sessionId: live.sessionId }).catch(() => {});
-		cancelTimer = setTimeout(() => killProviderSession(live), CANCEL_KILL_GRACE_MS);
+		cancelTimer = setTimeout(() => live.close(), CANCEL_KILL_GRACE_MS);
 	};
 	abort?.addEventListener("abort", onAbort, { once: true });
 
 	try {
-		const response = await live.connection.connection.prompt({
-			sessionId: live.sessionId,
-			prompt,
-		});
+		if (cold) await Promise.race([startAntigravityAcpSession(live, cwd), closed.promise]);
+		if (!sessionAlive(live)) throw new AIError.ConfigurationError("Antigravity ACP session could not start.");
+		await Promise.race([applySessionConfig(live, model, options), closed.promise]);
+		if (live.currentModeId !== (options.permissionMode ?? "default")) {
+			throw new AIError.ConfigurationError("Antigravity permission mode changed before dispatch.");
+		}
+		const prompt = buildPromptBlocks(context, cold);
+		abort?.throwIfAborted();
+		if (!sessionAlive(live)) throw new Error("Antigravity ACP session closed before dispatch.");
+		turn = createTurn(state, live, options);
+		live.activeTurn = turn;
+		live.lastUsedTokens = undefined;
+		const response = await Promise.race([
+			live.connection.connection.prompt({ sessionId: live.sessionId, prompt }),
+			closed.promise,
+		]);
 		applyUsage(state.output, response.usage, live.lastUsedTokens);
-		if (abort?.aborted) {
-			finishStream(state, live, turn, "aborted");
-			return;
-		}
-		finishStream(state, live, turn, mapStopReason(response.stopReason));
+		const cancelled = abort?.aborted || response.stopReason === "cancelled";
+		finishStream(state, turn, cancelled ? "aborted" : mapStopReason(response.stopReason));
 	} catch (error) {
-		if (abort?.aborted) {
-			finishStream(state, live, turn, "aborted");
-			return;
-		}
-		// A dead transport mid-prompt means the process is gone; drop it so the
-		// next turn rebuilds instead of probing a corpse.
-		if (!sessionAlive(live)) live.close();
-		throw error;
+		live.close();
+		if (!turn) throw error;
+		if (!abort?.aborted) state.output.errorMessage = antigravityAcpErrorText(error);
+		finishStream(state, turn, abort?.aborted ? "aborted" : "error");
 	} finally {
 		clearTimeout(cancelTimer);
 		abort?.removeEventListener("abort", onAbort);
-		if (live.activeTurn === turn) live.activeTurn = undefined;
+		live.activeTurn = undefined;
+		live.onClose = undefined;
 	}
 }
 
@@ -293,14 +281,11 @@ function createTurn(
 ): AntigravityAcpTurn {
 	const byId = new Map<string, TrackedToolBlock>();
 	const pending = new Map<string, ToolFrame>();
-	const pendingByTarget = new Map<string, ToolFrame>();
-	const echoIds = new Set<string>();
 	const turn: AntigravityAcpTurn = {
 		state,
 		blocks: byId,
 		pendingFrames: pending,
-		pendingByTarget,
-		echoIds,
+		retiredEchoIds: new Set(),
 		onToolResult: options.cursorOnToolResult,
 		onUpdate(update) {
 			switch (update.sessionUpdate) {
@@ -350,11 +335,10 @@ function createTurn(
 interface TrackedToolBlock {
 	block: ToolCall & { [kCursorExecResolved]?: true };
 	contentIndex: number;
-	toolName: string;
+	frame: ToolFrame;
+	outputText?: string;
 	ended: boolean;
 	paired: boolean;
-	/** Diff/op/path carried from the approval echo into the result details. */
-	editMeta?: { diff: string; op: "create" | "update"; path?: string; firstChangedLine?: number };
 }
 
 /** ACP `kind` → omp built-in tool name, so the TUI picks the native renderer. */
@@ -398,36 +382,26 @@ type ToolFrame = ToolCallUpdate & { sessionUpdate: "tool_call" | "tool_call_upda
 
 function handleToolUpdate(turn: AntigravityAcpTurn, state: AntigravityAcpStreamState, update: ToolFrame): void {
 	let tracked = turn.blocks.get(update.toolCallId);
+	if (tracked?.ended || turn.retiredEchoIds.has(update.toolCallId)) return;
 	if (!tracked) {
-		const status = update.status ?? "in_progress";
-		if (status === "pending") {
+		const idEcho = turn.pendingFrames.get(update.toolCallId);
+		if (update.status === "pending" || (idEcho && update.status == null)) {
 			// Approval echo: the same `toolCallId` also arrives in the
 			// `session/request_permission` request, and the call may never
 			// run under this id (denied, or re-issued under a `<session>:N`
 			// id by an auto-approved run). Hold it: its diff/rawInput seed
 			// the card the execution frames open — matched by id when the
 			// ids agree, or by kind+target when they do not.
-			const seen = turn.pendingFrames.get(update.toolCallId);
-			turn.pendingFrames.set(update.toolCallId, seen ? mergeFrames(seen, update) : update);
-			turn.echoIds.add(update.toolCallId);
-			const target = echoTarget(update);
-			if (target) {
-				const seenTarget = turn.pendingByTarget.get(target);
-				turn.pendingByTarget.set(target, seenTarget ? mergeFrames(seenTarget, update) : update);
-			}
+			turn.pendingFrames.set(update.toolCallId, idEcho ? mergeFrames(idEcho, update) : update);
 			return;
 		}
-		const idEcho = turn.pendingFrames.get(update.toolCallId);
+		if (idEcho) turn.pendingFrames.delete(update.toolCallId);
+		if (idEcho && update.status === "failed") {
+			// A denied approval never ran. Do not let its diff seed another call.
+			turn.retiredEchoIds.add(update.toolCallId);
+			return;
+		}
 		const echoed = idEcho ?? claimEchoByTarget(turn, update);
-		turn.pendingFrames.delete(update.toolCallId);
-		if (status === "failed" && (idEcho !== undefined || turn.echoIds.delete(update.toolCallId))) {
-			// Terminal failure of an echoed call under its own id (approval
-			// denied), or the "approved but never executed" tombstone of an
-			// echo whose run happened under another id: no work happened
-			// here, so no card — a failed card would report an execution
-			// that never ran.
-			return;
-		}
 		endText(state);
 		endThinking(state);
 		const frame = echoed ? mergeFrames(echoed, update) : update;
@@ -443,49 +417,67 @@ function handleToolUpdate(turn: AntigravityAcpTurn, state: AntigravityAcpStreamS
 		tracked = {
 			block,
 			contentIndex: state.output.content.length - 1,
-			toolName,
+			frame,
+			outputText: resultText(frame.rawOutput),
 			ended: false,
 			paired: false,
-			editMeta: editMetaFromFrame(frame),
 		};
 		turn.blocks.set(update.toolCallId, tracked);
 		state.stream.push({ type: "toolcall_start", contentIndex: tracked.contentIndex, partial: state.output });
-	} else if (update.kind !== undefined || update.title !== undefined) {
-		tracked.toolName = mapToolName(update.kind, update.title) || tracked.toolName;
-		tracked.block.name = tracked.toolName;
-	}
-	// Later frames refine arguments (rawInput, diff). The cumulative
-	// `message_update` re-lists the block, so no extra delta event is needed —
-	// mutating `block.arguments` is enough for live and rebuilt paths alike.
-	if (update.rawInput !== undefined || hasDiffContent(update) || update.locations !== undefined) {
-		tracked.block.arguments = { ...tracked.block.arguments, ...toolArguments(update, tracked.toolName) };
+	} else {
+		const frame = mergeFrames(tracked.frame, update);
+		tracked.frame = frame;
+		tracked.outputText = resultText(update.rawOutput) ?? tracked.outputText;
+		// Live cards choose a renderer at toolcall_start. Rebuild and result
+		// pairing must use that same name, even as the progress title changes.
+		if (update.rawInput != null || update.content?.length || update.locations?.length || update.title != null) {
+			tracked.block.arguments = toolArguments(frame, tracked.block.name);
+		}
 	}
 
 	const status = update.status;
 	if (status === "completed" || status === "failed") {
 		endToolBlock(state, tracked);
-		const text = resultText(update.rawOutput) ?? update.title?.trim() ?? "completed";
-		void deliverToolResult(turn, tracked, text, status === "failed", update.rawOutput);
+		const text = tracked.outputText ?? contentText(tracked.frame) ?? (update.title?.trim() || status);
+		void deliverToolResult(turn, tracked, text, status === "failed", tracked.frame.rawOutput);
 	}
 }
 
 /** Overlay a later frame onto an earlier one; absent/null fields carry over. */
 function mergeFrames(base: ToolFrame, next: ToolFrame): ToolFrame {
+	const input = asRecord(next.rawInput);
+	const output = asRecord(next.rawOutput);
+	// Text and diffs may arrive in separate snapshots. Keep the latest of
+	// each without concatenating repeated snapshots of the same payload.
+	let content = next.content?.length ? next.content : base.content;
+	if (next.content?.length && base.content?.length) {
+		const hasText = next.content.some(item => item.type === "content" && item.content.type === "text");
+		const hasDiff = next.content.some(item => item.type === "diff");
+		const retained = base.content.filter(item =>
+			item.type === "diff" ? !hasDiff : !hasText && item.type === "content" && item.content.type === "text",
+		);
+		if (retained.length) content = [...next.content, ...retained];
+	}
 	return {
 		...base,
 		...next,
 		kind: next.kind ?? base.kind,
 		title: next.title ?? base.title,
-		content: next.content ?? base.content,
-		locations: next.locations ?? base.locations,
-		rawInput: next.rawInput ?? base.rawInput,
-		rawOutput: next.rawOutput ?? base.rawOutput,
+		content,
+		locations: next.locations?.length ? next.locations : base.locations,
+		rawInput: input ? { ...asRecord(base.rawInput), ...input } : (next.rawInput ?? base.rawInput),
+		rawOutput: output ? { ...asRecord(base.rawOutput), ...output } : (next.rawOutput ?? base.rawOutput),
 	};
 }
 
-/** Frames carrying a diff/content payload (tool_call / tool_call_update). */
-function hasDiffContent(update: { content?: unknown }): boolean {
-	return Array.isArray(update.content) && update.content.length > 0;
+function contentText(frame: ToolFrame): string | undefined {
+	const parts: string[] = [];
+	for (const item of frame.content ?? []) {
+		if (item.type === "content" && item.content.type === "text" && item.content.text.trim()) {
+			parts.push(item.content.text);
+		}
+	}
+	return parts.length ? parts.join("\n") : undefined;
 }
 
 function endToolBlock(state: AntigravityAcpStreamState, tracked: TrackedToolBlock): void {
@@ -512,7 +504,7 @@ async function deliverToolResult(
 	const result: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId: tracked.block.id,
-		toolName: tracked.toolName,
+		toolName: tracked.block.name,
 		content: [{ type: "text", text }],
 		...(details ? { details } : {}),
 		isError,
@@ -527,21 +519,12 @@ async function deliverToolResult(
 
 /**
  * Renderer-facing result details: `EditToolDetails`-shaped diff for edit
- * cards (built from the approval echo — execution frames never carry it),
+ * cards (from approval and execution frames),
  * bash-shaped exit code for command cards.
  */
 function resultDetails(tracked: TrackedToolBlock, rawOutput?: unknown): Record<string, unknown> | undefined {
-	if (tracked.toolName === "edit" && tracked.editMeta) {
-		return {
-			diff: tracked.editMeta.diff,
-			op: tracked.editMeta.op,
-			...(tracked.editMeta.path !== undefined ? { path: tracked.editMeta.path } : {}),
-			...(tracked.editMeta.firstChangedLine !== undefined
-				? { firstChangedLine: tracked.editMeta.firstChangedLine }
-				: {}),
-		};
-	}
-	if (tracked.toolName === "bash") {
+	if (tracked.block.name === "edit") return editMetaFromFrame(tracked.frame);
+	if (tracked.block.name === "bash") {
 		const rec = asRecord(rawOutput);
 		const exitCode =
 			typeof rec?.exitCode === "number"
@@ -573,13 +556,19 @@ function echoTarget(update: ToolFrame): string | undefined {
 	return path ? `${kind}:${path}` : undefined;
 }
 
-/** Claim (consume) the pending echo matching this frame's kind+target. */
+/** Use one source of truth so denial, retargeting and same-id runs cannot leave stale matches. */
 function claimEchoByTarget(turn: AntigravityAcpTurn, update: ToolFrame): ToolFrame | undefined {
+	if (!turn.pendingFrames.size || !update.kind) return undefined;
 	const target = echoTarget(update);
 	if (!target) return undefined;
-	const echo = turn.pendingByTarget.get(target);
+	let echo: ToolFrame | undefined;
+	for (const candidate of turn.pendingFrames.values()) {
+		if (echoTarget(candidate) !== target) continue;
+		if (echo) return undefined;
+		echo = candidate;
+	}
 	if (echo) {
-		turn.pendingByTarget.delete(target);
+		turn.retiredEchoIds.add(echo.toolCallId);
 		turn.pendingFrames.delete(echo.toolCallId);
 	}
 	return echo;
@@ -623,7 +612,7 @@ function toolArguments(update: ToolFrame, toolName: string): Record<string, unkn
 	const diff = firstDiff(update);
 	switch (toolName) {
 		case "edit": {
-			const path = strOf(raw?.TargetFile ?? raw?.file_path ?? raw?.path) ?? location;
+			const path = strOf(raw?.TargetFile ?? raw?.file_path ?? raw?.path) ?? location ?? firstDiffPath(update);
 			const out: Record<string, unknown> = {};
 			if (path) out.path = path;
 			// Render-only diff fields: the TUI edit renderer reads newText/diff.
@@ -680,7 +669,7 @@ function resultText(rawOutput: unknown): string | undefined {
 	if (typeof rawOutput === "string") return rawOutput.trim() || undefined;
 	const rec = asRecord(rawOutput);
 	if (!rec) return undefined;
-	for (const key of ["combinedOutput", "formatted_output", "output", "CommandOutput", "rawOutput"]) {
+	for (const key of ["combinedOutput", "formatted_output", "output", "CommandOutput", "rawOutput", "text"]) {
 		const value = rec[key];
 		if (typeof value === "string" && value.trim()) return value;
 	}
@@ -711,6 +700,7 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 		);
 	}
 	const profileHome = await ensureAntigravityProfile("oauth-personal");
+	if (session.closed) return;
 
 	let authUrlText = "";
 	const connection = await connectAntigravityAcp({
@@ -720,15 +710,20 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 		workspaceDir: cwd,
 		harnessPath: install.harnessPath,
 		onAuthText: text => {
-			authUrlText += text;
+			authUrlText = (authUrlText + text).slice(-128 * 1024);
 		},
-		client: conn => antigravityAcpClient(session, conn),
+		client: () => antigravityAcpClient(session),
 	});
 	session.connection = connection;
-	session.install = install;
-	session.cwd = cwd;
+	if (session.closed) {
+		// close() raced the async spawn, before it could see the child.
+		killProviderSession(session);
+		return;
+	}
+	void connection.exited.then(session.close);
+	void connection.connection.closed.then(session.close);
 
-	const initialized = await connection.connection.initialize({
+	await connection.connection.initialize({
 		protocolVersion: 1,
 		clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 		clientInfo: { name: "oh-my-pi", title: "oh-my-pi", version: VERSION },
@@ -737,13 +732,9 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 	// The personal sign-in is the only permitted flow; the binary accepts its
 	// id even when `initialize` does not list it (API-key/Vertex methods exist
 	// but are out of scope here).
-	const preferred = initialized.authMethods?.find(method => method.id === "oauth-personal");
-	const fallback = initialized.authMethods?.find(method => method.type === undefined || method.type === "agent");
-	const methodId = preferred?.id ?? fallback?.id ?? "oauth-personal";
 	try {
-		await connection.connection.authenticate({ methodId });
+		await connection.connection.authenticate({ methodId: "oauth-personal" });
 	} catch (error) {
-		killProviderSession(session);
 		const authUrl = authUrlText ? parseAntigravityAcpAuthUrl(authUrlText) : null;
 		const hint = authUrl
 			? ` The server offered a sign-in link (open it, then run /login antigravity): ${authUrl}`
@@ -755,42 +746,23 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 	session.sessionId = created.sessionId;
 	session.configOptions = created.configOptions ?? [];
 	session.currentModeId = created.modes?.currentModeId;
-
-	connection.exited.then(() => {
-		const turn = session.activeTurn;
-		if (turn) {
-			const state = turn.state;
-			if (!state.stream.done) {
-				state.output.stopReason = "error";
-				state.output.errorMessage = "The Antigravity server process exited mid-turn.";
-				turn.flushUnfinished();
-				state.stream.push({ type: "error", reason: "error", error: state.output });
-			}
-		}
-		session.sessionId = "";
-	});
+	session.modeIds = created.modes?.availableModes.map(mode => mode.id) ?? [];
 }
 
-function antigravityAcpClient(session: AntigravityAcpSession, _conn: unknown): Client {
+function antigravityAcpClient(session: AntigravityAcpSession): Client {
 	return {
 		async requestPermission(params) {
-			// The binary asked its OWN tools for approval inside our cwd. The AI
-			// layer has no approval UI, so honor the least-granting allow option
-			// once. `interaction_*` ids are questions, not permissions — refuse
-			// gracefully rather than guessing an answer.
-			const options = params.options ?? [];
-			const isQuestion = String(params.toolCall?.toolCallId ?? "").startsWith("interaction_");
-			if (!isQuestion) {
-				const allow = options.find(option => option.kind === "allow_once");
-				if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
+			// Do not make a persistent decision or answer an interaction on the user's behalf.
+			if (session.closed || !session.activeTurn || params.sessionId !== session.sessionId) {
+				return { outcome: { outcome: "cancelled" } };
 			}
-			const reject =
-				options.find(option => option.kind === "reject_once") ?? options.find(o => o.kind === "reject_always");
+			const reject = params.options?.find(option => option.kind === "reject_once");
 			if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };
 			return { outcome: { outcome: "cancelled" } };
 		},
 		sessionUpdate(params) {
-			if (params.sessionId !== session.sessionId) return;
+			if (session.closed || params.sessionId !== session.sessionId) return;
+			if (params.update.sessionUpdate === "current_mode_update") session.currentModeId = params.update.currentModeId;
 			session.activeTurn?.onUpdate(params.update);
 		},
 	};
@@ -802,16 +774,16 @@ async function applySessionConfig(
 	model: Model<"antigravity-acp">,
 	options: AntigravityAcpOptions,
 ): Promise<void> {
-	if (options.permissionMode && session.currentModeId !== undefined) {
-		const wanted = options.permissionMode;
-		if (session.currentModeId !== wanted) {
-			try {
-				await session.connection.connection.setSessionMode({ sessionId: session.sessionId, modeId: wanted });
-				session.currentModeId = wanted;
-			} catch {
-				// Older binaries hide modes behind configOptions; the model/think
-				// selects below still apply. Mode is a convenience, not a gate.
-			}
+	const modeId = options.permissionMode ?? "default";
+	if (!session.modeIds.includes(modeId)) {
+		throw new AIError.ConfigurationError(`Antigravity permission mode '${modeId}' is unavailable.`);
+	}
+	if (session.currentModeId !== modeId) {
+		try {
+			await session.connection.connection.setSessionMode({ sessionId: session.sessionId, modeId });
+			session.currentModeId = modeId;
+		} catch (cause) {
+			throw new AIError.ConfigurationError(`Could not set Antigravity permission mode '${modeId}'.`, { cause });
 		}
 	}
 
@@ -888,18 +860,14 @@ function pickThinkingLevel(
  * resumed omp chat): replay user/assistant text so the agent has context —
  * its own conversation memory starts empty.
  */
-function buildPromptBlocks(
-	model: Model<"antigravity-acp">,
-	context: Context,
-	session: AntigravityAcpSession,
-): ContentBlock[] {
+function buildPromptBlocks(context: Context, cold: boolean): ContentBlock[] {
 	const messages = context.messages;
 	const lastUser = findLastUserIndex(messages);
 	if (lastUser < 0) {
 		throw new AIError.ConfigurationError("Antigravity turn requires a user message.");
 	}
 	const blocks: ContentBlock[] = [];
-	if (session.configOptions.length > 0 && hasPriorTurns(messages, lastUser)) {
+	if (cold && hasPriorTurns(messages, lastUser)) {
 		// Replay the user's own words, but omit assistant turns produced by
 		// another provider: on `oauth-personal` the agent may see this
 		// session's conversation, not a foreign provider's model output.
@@ -1026,25 +994,20 @@ function endThinking(state: AntigravityAcpStreamState): void {
 
 function finishStream(
 	state: AntigravityAcpStreamState,
-	session: AntigravityAcpSession,
 	turn: AntigravityAcpTurn,
-	reason: "stop" | "length" | "aborted",
+	reason: "stop" | "length" | "aborted" | "error",
 ): void {
 	endText(state);
 	endThinking(state);
 	// Every mirrored block needs toolcall_end + a paired result, or the
 	// rebuild strips the whole interaction as an unanswered call.
 	turn.flushUnfinished();
-	if (reason === "aborted") {
-		state.output.stopReason = "aborted";
-		state.stream.push({ type: "error", reason: "aborted", error: state.output });
+	state.output.stopReason = reason;
+	if (reason === "aborted" || reason === "error") {
+		state.stream.push({ type: "error", reason, error: state.output });
 		return;
 	}
-	state.output.stopReason = reason;
 	state.stream.push({ type: "done", reason, message: state.output });
-	// A cancelled/failed turn leaves the ACP session usable; only a dead
-	// transport forces a rebuild on the next turn.
-	if (!sessionAlive(session)) session.close();
 }
 
 function mapStopReason(reason: string): "stop" | "length" {

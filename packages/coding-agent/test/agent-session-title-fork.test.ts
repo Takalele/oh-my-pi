@@ -69,6 +69,19 @@ async function promptTitled(target: AgentSession, text = FIRST_MESSAGE): Promise
 }
 
 describe("AgentSession auto-titling", () => {
+	it("keeps Antigravity ACP chat turns free of title forks and fallback requests", async () => {
+		const { target, main, side } = createSession({ main: { handler: { content: ["Done"] } } });
+		target.agent.setModel({ ...target.model!, api: "antigravity-acp" });
+		const titleInputs = stubTitleModel();
+
+		await target.prompt(FIRST_MESSAGE);
+		await target.prompt("Run the park tests again");
+
+		expect(main.calls).toHaveLength(2);
+		expect(side.calls).toHaveLength(0);
+		expect(titleInputs).toEqual([]);
+	});
+
 	it.each<[string, (target: AgentSession) => Promise<unknown>]>([
 		["a typed first message", target => target.prompt(FIRST_MESSAGE)],
 		[

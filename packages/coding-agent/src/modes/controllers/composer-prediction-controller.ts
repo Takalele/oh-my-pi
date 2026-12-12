@@ -1,5 +1,6 @@
 import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { isInteractiveOnly } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -260,6 +261,7 @@ export class ComposerPredictionController {
 		// billed request either way.
 		const model = session.model;
 		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (isInteractiveOnly(model)) return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

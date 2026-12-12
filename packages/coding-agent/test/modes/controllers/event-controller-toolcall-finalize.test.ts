@@ -9,9 +9,10 @@ import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
-import { assistantMessage, messageUpdate, useControllerEnv } from "../../helpers/ucodingagen14";
+import { assistantMessage, messageUpdate, toolEnd, useControllerEnv } from "../../helpers/ucodingagen14";
 
 useControllerEnv();
 
@@ -78,5 +79,93 @@ describe("EventController finalizes assistant block when tool-call args stream",
 		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
 		expect(segment.view.finalized.peek()).toBe(true);
 		controller.dispose();
+	});
+});
+
+describe("server-executed ACP tool snapshots", () => {
+	const snapshot = (name: string, args: Record<string, unknown>) =>
+		assistantMessage([{ type: "toolCall", id: "remote", name, arguments: args }], { api: "antigravity-acp" });
+	const cards = (ctx: InteractiveModeContext) =>
+		ctx.shell.transcript.blocks().flatMap(block => {
+			const entry = ctx.transcriptEntry(block);
+			return entry?.kind === "tool" ? [entry.tool] : [];
+		});
+	const result = { content: [{ type: "text", text: "remote result" }] };
+
+	it("mounts a pathless read without execution_start and consumes an early result once", async () => {
+		const message = snapshot("read", { uri: "remote.txt" });
+		const { controller, ctx } = createFixture(message);
+		await controller.handleEvent(toolEnd("remote", "read", result));
+		await controller.handleEvent(messageUpdate(message));
+		expect(cards(ctx)[0]?.call?.name).toBe("read");
+		await controller.handleEvent(messageUpdate(message));
+		await controller.handleEvent({ type: "message_end", message });
+		expect(cards(ctx)).toHaveLength(1);
+		const rebuilt = createInteractiveModeContext();
+		try {
+			new UiHelpers(rebuilt).renderSessionContext({
+				messages: [
+					message,
+					{
+						role: "toolResult",
+						toolCallId: "remote",
+						toolName: "read",
+						content: [{ type: "text", text: "remote result" }],
+						isError: false,
+						timestamp: message.timestamp,
+					},
+				],
+				thinkingLevel: "off",
+				serviceTier: undefined,
+				models: {},
+				injectedTtsrRules: [],
+				mode: "none",
+			});
+			const facts = (context: InteractiveModeContext) =>
+				cards(context).map(({ call }) => [call?.name, call?.args, call?.facts.result()?.content]);
+			expect(facts(ctx)).toEqual(facts(rebuilt));
+		} finally {
+			rebuilt.shell.transcript.clear();
+			rebuilt.shell.surface.dispose();
+		}
+		expect(cards(ctx)[0]?.call?.facts.result()?.content).toEqual(result.content);
+		expect(ctx.pendingTools.has("remote")).toBe(false);
+	});
+
+	it("moves a pathless read into one group and updates its target after completion", async () => {
+		const message = snapshot("read", {});
+		const { controller, ctx } = createFixture(message);
+		await controller.handleEvent(messageUpdate(message));
+		expect(ctx.pendingTools.get("remote")?.call?.name).toBe("read");
+		await controller.handleEvent(messageUpdate(snapshot("read", { path: "early.ts" })));
+		await controller.handleEvent(toolEnd("remote", "read", result));
+		await controller.handleEvent({ type: "message_end", message: snapshot("read", { path: "final.ts" }) });
+		expect(cards(ctx)).toHaveLength(1);
+		expect(cards(ctx)[0]?.group?.entries()).toMatchObject([{ path: "final.ts", status: "success" }]);
+		expect(blockText(cards(ctx)[0]!.block)).toContain("final.ts");
+		expect(ctx.pendingTools.has("remote")).toBe(false);
+	});
+
+	it("keeps late arguments and a final-only name change on one settled card", async () => {
+		const message = snapshot("other", {});
+		const { controller, ctx } = createFixture(message);
+		await controller.handleEvent(messageUpdate(message));
+		await controller.handleEvent(toolEnd("remote", "other", result, true));
+		await controller.handleEvent(messageUpdate(snapshot("other", { command: "pwd" })));
+		expect(cards(ctx)[0]?.call?.args).toEqual({ command: "pwd" });
+		await controller.handleEvent({ type: "message_end", message: snapshot("bash", { command: "ls" }) });
+		expect(cards(ctx)).toHaveLength(1);
+		const call = cards(ctx)[0]?.call;
+		expect(call?.name).toBe("bash");
+		expect(call?.args).toEqual({ command: "ls" });
+		expect(call?.facts.result()).toMatchObject({ ...result, isError: true });
+		expect(ctx.pendingTools.has("remote")).toBe(false);
+	});
+
+	it("still defers local reads until a path arrives", async () => {
+		const message = assistantMessage(snapshot("read", {}).content);
+		const { controller, ctx } = createFixture(message);
+		await controller.handleEvent(messageUpdate(message));
+		expect(cards(ctx)).toHaveLength(0);
 	});
 });

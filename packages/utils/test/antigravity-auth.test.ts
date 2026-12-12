@@ -16,7 +16,7 @@ const VALID_URL =
 	"https://accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A8791%2F&state=s";
 
 describe("antigravity env scrub", () => {
-	it("removes ambient Google credentials case-insensitively but keeps unrelated vars", () => {
+	it("removes ambient Google credentials case-insensitively but keeps system paths", () => {
 		const scrubbed = scrubAntigravityAcpEnv({
 			GEMINI_API_KEY: "k",
 			google_api_key: "k",
@@ -29,6 +29,33 @@ describe("antigravity env scrub", () => {
 		expect(scrubbed.GOOGLE_CLOUD_PROJECT).toBeUndefined();
 		expect(scrubbed.Path).toBe("/usr/bin");
 		expect(scrubbed.HOME).toBe("/home/u");
+	});
+
+	it("inherits only runtime settings and known fixture controls, not unrelated credentials", () => {
+		const runtime = {
+			SystemRoot: "C:\\Windows",
+			https_proxy: "http://proxy.example:8080",
+			NO_PROXY: "localhost",
+			SSL_CERT_FILE: "/etc/custom.pem",
+			LANG: "en_US.UTF-8",
+			ANTIGRAVITY_FAKE_MODE: "happy",
+			ANTIGRAVITY_FAKE_CHOICE_STYLE: "sku",
+			ANTIGRAVITY_FAKE_ECHO: "1",
+			ANTIGRAVITY_FAKE_PROMPT_ECHO: "1",
+		};
+		const scrubbed = scrubAntigravityAcpEnv({
+			...runtime,
+			OPENAI_API_KEY: "key",
+			Anthropic_Auth_Token: "token",
+			AWS_SECRET_ACCESS_KEY: "secret",
+			GITHUB_TOKEN: "token",
+			SSH_AUTH_SOCK: "/agent.sock",
+			DATABASE_URL: "postgres://user:password@localhost/db",
+			ANTIGRAVITY_FAKE_SECRET: "secret",
+			BROWSER: "ambient-browser",
+			NODE_OPTIONS: "--require=ambient.js",
+		});
+		expect(scrubbed).toEqual(runtime);
 	});
 });
 

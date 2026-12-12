@@ -69,33 +69,62 @@ export async function ensureAntigravityProfile(
 	return home;
 }
 
-/** Environment keys scrubbed (case-insensitively) from the spawned process. */
-export const ANTIGRAVITY_REMOVED_ENV_KEYS: readonly string[] = [
-	"GEMINI_API_KEY",
-	"GOOGLE_API_KEY",
-	"GOOGLE_APPLICATION_CREDENTIALS",
-	"GOOGLE_CLOUD_PROJECT",
-	"GOOGLE_CLOUD_LOCATION",
-	"GOOGLE_CLOUD_QUOTA_PROJECT",
-	"GOOGLE_GENAI_USE_VERTEXAI",
-	"GCLOUD_PROJECT",
-	"CLOUDSDK_CORE_PROJECT",
-	"AGY_ACP_CCPA_PROJECT",
-	"AGY_ACP_ENABLE_OAUTH",
-	"GEMINI_HOME",
-	"AGY_ACP_FORCE_FILE_STORAGE",
-	"ANTIGRAVITY_HARNESS_PATH",
-	"BROWSER",
-	"PYTHONUNBUFFERED",
-	"ELECTRON_RUN_AS_NODE",
-];
+// Inherit only runtime settings. Provider credentials and arbitrary user secrets
+// have no common naming convention, so a denylist cannot isolate the child.
+const INHERITED_ENV_KEYS: Record<string, true> = {
+	PATH: true,
+	HOME: true,
+	USER: true,
+	LOGNAME: true,
+	SHELL: true,
+	TERM: true,
+	LANG: true,
+	LANGUAGE: true,
+	LC_ALL: true,
+	LC_CTYPE: true,
+	LC_MESSAGES: true,
+	TZ: true,
+	XDG_CONFIG_HOME: true,
+	XDG_CACHE_HOME: true,
+	XDG_DATA_HOME: true,
+	XDG_STATE_HOME: true,
+	XDG_RUNTIME_DIR: true,
+	DISPLAY: true,
+	WAYLAND_DISPLAY: true,
+	SYSTEMROOT: true,
+	WINDIR: true,
+	COMSPEC: true,
+	PATHEXT: true,
+	USERPROFILE: true,
+	USERNAME: true,
+	HOMEDRIVE: true,
+	HOMEPATH: true,
+	APPDATA: true,
+	LOCALAPPDATA: true,
+	PROGRAMDATA: true,
+	PROGRAMFILES: true,
+	"PROGRAMFILES(X86)": true,
+	HTTP_PROXY: true,
+	HTTPS_PROXY: true,
+	ALL_PROXY: true,
+	NO_PROXY: true,
+	SSL_CERT_FILE: true,
+	SSL_CERT_DIR: true,
+	NODE_EXTRA_CA_CERTS: true,
+	// Controls understood by the test ACP executable, not an open-ended prefix.
+	ANTIGRAVITY_FAKE_MODE: true,
+	ANTIGRAVITY_FAKE_CHOICE_STYLE: true,
+	ANTIGRAVITY_FAKE_ECHO: true,
+	ANTIGRAVITY_FAKE_PROMPT_ECHO: true,
+};
 
-/** Copies the env without any key on the scrub list (case-insensitive). */
-export function scrubAntigravityAcpEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const scrubbed = new Set(ANTIGRAVITY_REMOVED_ENV_KEYS.map(key => key.toLowerCase()));
-	const out: NodeJS.ProcessEnv = {};
-	for (const [key, value] of Object.entries(env)) {
-		if (!scrubbed.has(key.toLowerCase())) out[key] = value;
+/** Match case-insensitively but preserve spelling (e.g. Path, https_proxy). */
+export function scrubAntigravityAcpEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const key of Object.keys(env)) {
+		if (!Object.hasOwn(INHERITED_ENV_KEYS, key.toUpperCase())) continue;
+		const value = env[key];
+		if (value !== undefined) out[key] = value;
 	}
 	return out;
 }
@@ -114,14 +143,18 @@ export async function buildAntigravityAcpEnv(opts: {
 	harnessPath: string | null;
 	captureMarkerStream?: undefined;
 }): Promise<Record<string, string>> {
-	const env = scrubAntigravityAcpEnv(process.env) as Record<string, string>;
+	const env = scrubAntigravityAcpEnv(process.env);
 	env.GEMINI_HOME = opts.profileHome;
 	env.AGY_ACP_FORCE_FILE_STORAGE = "1";
 	if (opts.harnessPath) env.ANTIGRAVITY_HARNESS_PATH = opts.harnessPath;
 	const tmp = path.join(opts.profileHome, "tmp");
 	await fs.mkdir(tmp, { recursive: true, mode: 0o700 });
 	env.TMPDIR = tmp;
-	if (process.platform === "linux") {
+	if (process.platform === "win32") {
+		env.TEMP = tmp;
+		env.TMP = tmp;
+	}
+	if (process.platform === "linux" && !env.SSL_CERT_FILE) {
 		for (const bundle of LINUX_CA_BUNDLES) {
 			try {
 				await fs.access(bundle);

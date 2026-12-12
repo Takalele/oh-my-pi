@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { isInteractiveOnly } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { getBundledModel, getBundledModels, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
@@ -10,6 +11,14 @@ function fixture(provider: GeneratedProvider, predicate?: (candidate: Model) => 
 	if (!found) throw new Error(`missing bundled fixture for ${provider}`);
 	return found;
 }
+
+test("interactive-only follows the ACP transport, not the provider or model id", () => {
+	const model = { provider: "antigravity", id: "gemini-pro-agent" };
+	expect(isInteractiveOnly({ ...model, api: "antigravity-acp" })).toBe(true);
+	expect(isInteractiveOnly({ ...model, api: "google-generative-ai" })).toBe(false);
+	expect(isInteractiveOnly({ provider: "custom", id: "discovered", api: "antigravity-acp" })).toBe(true);
+	expect(isInteractiveOnly(fixture("cursor", m => m.api === "cursor-agent"))).toBe(false);
+});
 
 test("transports that cannot encode output limits are omitted", () => {
 	expect(supportsOutputTokenLimit(fixture("openai-codex", m => m.api === "openai-codex-responses"))).toBe(false);

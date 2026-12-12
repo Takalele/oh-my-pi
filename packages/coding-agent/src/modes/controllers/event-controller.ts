@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -1235,16 +1235,25 @@ export class EventController {
 	}
 
 	/** Mount a call's card (or reply block) and route its events to it. */
-	#presentToolCard(toolCallId: string, name: string, args: unknown, tool: AgentTool | undefined): PendingTool {
-		const card = this.ctx.presentToolCall({
-			name,
-			args,
-			tool,
-			id: toolCallId,
-			cwd: this.ctx.sessionManager.getCwd(),
-			// The making message's time, as a resume replays it; a call executing before its message streams uses now.
-			...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
-		});
+	#presentToolCard(
+		toolCallId: string,
+		name: string,
+		args: unknown,
+		tool: AgentTool | undefined,
+		before?: TranscriptBlock,
+	): PendingTool {
+		const card = this.ctx.presentToolCall(
+			{
+				name,
+				args,
+				tool,
+				id: toolCallId,
+				cwd: this.ctx.sessionManager.getCwd(),
+				// The making message's time, as a resume replays it; a call executing before its message streams uses now.
+				...(this.ctx.streamingMessage ? { timestamp: this.ctx.streamingMessage.timestamp } : {}),
+			},
+			before ? { before } : undefined,
+		);
 		this.#trackPreview(toolCallId, name, tool);
 		this.#applyPendingStreamPreview(toolCallId, card);
 		this.ctx.pendingTools.set(toolCallId, card);
@@ -2546,6 +2555,65 @@ export class EventController {
 		this.#resetReadGroup();
 	}
 
+	#mountStreamedRead(content: ToolCall, timestamp: number, before?: TranscriptBlock): PendingTool {
+		this.#trackReadToolCall(content.id, content.arguments);
+		const newGroup = !this.#lastReadGroup;
+		const group = before ? this.ctx.presentReadGroup({ before }) : this.#getReadGroup();
+		if (before || newGroup) this.#streamBlocks.add(group.block);
+		group.updateArgs(content.arguments, content.id, timestamp);
+		this.ctx.pendingTools.set(content.id, group);
+		this.#toolTimelineComponents.set(content.id, group);
+		if (before) this.#closedReadGroups.add(group);
+		return group;
+	}
+
+	// ACP mirrors server work, not partial local JSON. There may never be a path or an
+	// execution start, and even a settled call can gain a new name or arguments at done.
+	#syncAcpTool(content: ToolCall, timestamp: number): void {
+		const { id, arguments: args } = content;
+		const tool = this.ctx.viewSession.getToolByName(content.name);
+		const name = toolRenderName(content.name, tool);
+		const grouped = name === "read" && readArgsCollapseIntoGroup(args);
+		const pending = this.ctx.pendingTools.get(id);
+		const previous = pending ?? this.#toolTimelineComponents.get(id);
+		const entry = previous?.group?.entries().find(read => read.id === id);
+		if (previous) {
+			const reply = name === "write" && isReplyWrite(name, args) === true && this.ctx.viewSession.hasBuiltInTool(name);
+			if (grouped ? previous.group : reply ? previous.reply : previous.call?.name === name) {
+				if (Bun.deepEquals(entry?.args ?? previous.call?.args, args, true)) return;
+				if (grouped && pending) this.#trackReadToolCall(id, args);
+				previous.updateArgs(args, id);
+				if (entry?.result) previous.updateResult(entry.result, false, id);
+				return;
+			}
+			if (this.ctx.shell.transcript.retired(previous.block)) return;
+		}
+
+		// A presenter owns its tool name. Replace just this entry in transcript order,
+		// carrying the result without repeating completion side effects.
+		const result = pending ? undefined : entry?.result ?? previous?.call?.facts.result();
+		const before = this.#blockAfter(previous?.block);
+		if (previous) this.#retractToolCardEntry(id, previous);
+		this.#resolveDisplaceablePoll(name);
+		let component: PendingTool;
+		if (grouped) {
+			component = this.#mountStreamedRead(content, timestamp, before);
+		} else {
+			this.#resetReadGroup();
+			component = this.#presentToolCard(id, name, args, tool, before);
+			this.#streamBlocks.add(component.block);
+		}
+		if (previous && !pending) {
+			component.setArgsComplete(id);
+			if (result) component.updateResult(result, false, id);
+			else component.seal();
+			this.#releasePendingTool(id, component);
+			this.clearReadToolCall(id);
+		} else {
+			this.#settleHeldCompletionIfPresent(id, component);
+		}
+	}
+
 	async #handleMessageUpdate(event: Extract<AgentSessionEvent, { type: "message_update" }>): Promise<void> {
 		const generation = this.#dispatchGeneration;
 		this.#ensureWorkingLoaderWhileStreaming();
@@ -2610,6 +2678,10 @@ export class EventController {
 			for (let contentIndex = 0; contentIndex < this.ctx.streamingMessage.content.length; contentIndex++) {
 				const content = this.ctx.streamingMessage.content[contentIndex]!;
 				if (content.type !== "toolCall") continue;
+				if (message.api === "antigravity-acp") {
+					this.#syncAcpTool(content, message.timestamp);
+					continue;
+				}
 				const tool = this.ctx.viewSession.getToolByName(content.name);
 				const renderToolName = toolRenderName(content.name, tool);
 				if (renderToolName === "read") {
@@ -2627,13 +2699,7 @@ export class EventController {
 						} else if (!this.#toolTimelineComponents.has(content.id)) {
 							// A completed read remains in the timeline after leaving pendingTools.
 							this.#resolveDisplaceablePoll(renderToolName);
-							this.#trackReadToolCall(content.id, content.arguments);
-							const newGroup = !this.#lastReadGroup;
-							const group = this.#getReadGroup();
-							if (newGroup) this.#streamBlocks.add(group.block);
-							group.updateArgs(content.arguments, content.id, this.ctx.streamingMessage.timestamp);
-							this.ctx.pendingTools.set(content.id, group);
-							this.#toolTimelineComponents.set(content.id, group);
+							const group = this.#mountStreamedRead(content, message.timestamp);
 							this.#settleHeldCompletionIfPresent(content.id, group);
 						}
 						continue;
@@ -2833,6 +2899,11 @@ export class EventController {
 			// is never re-keyed: tool_execution_start mounts a second card under
 			// the minted id and the streamed one ghosts until sealed.
 			this.#reconcileStreamedToolCallIds(this.ctx.streamingMessage.content);
+			if (event.message.api === "antigravity-acp") {
+				for (const content of event.message.content) {
+					if (content.type === "toolCall") this.#syncAcpTool(content, event.message.timestamp);
+				}
+			}
 			batch(() => {
 				streaming.transient.set(false);
 				streaming.message.set(displayTimeline.beforeTools);

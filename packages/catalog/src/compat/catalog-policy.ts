@@ -34,3 +34,8 @@ export function resolveCatalogPolicy(
 	catalogPolicyCache.set(key, policy);
 	return policy;
 }
+
+/** Whether the host must skip automatic side turns and user-message reminders. */
+export function isInteractiveOnly(model: CatalogPolicyInputs | undefined): boolean {
+	return model !== undefined && resolveCatalogPolicy(model).interactiveOnly === true;
+}

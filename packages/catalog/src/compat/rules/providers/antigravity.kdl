@@ -5,6 +5,12 @@
 // `configOptions` model select; the `-low/-medium/-high` tiers collapse into
 // effort families by the shared variant grammar (compat/collapse.ts).
 
+// Side requests replay history into another tool-capable agent. It also
+// receives injected reminders verbatim as part of the operator's message.
+on-api "antigravity-acp" {
+	interactive-only #true
+}
+
 provider "antigravity" {
 	default-model "gemini-3.7-flash-high"
 	dynamic-models-authoritative #true
