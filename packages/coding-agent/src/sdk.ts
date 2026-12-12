@@ -303,6 +303,7 @@ import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
+	type SkillVisibilitySnapshot,
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
@@ -946,6 +947,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** @internal Restore a parked subagent's live and rendered skill visibility. */
+	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
@@ -4755,6 +4758,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolNames,
 			tools,
 			toolCommands,
+			hiddenSkillNames,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
 			let activeRepoContext = initialActiveRepoContext;
@@ -4973,7 +4977,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
-				hiddenSkills: session?.hiddenSkillNames,
+				hiddenSkills: hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -5208,6 +5212,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			initialToolNames,
 			toolRegistry,
 			toolSession.toolCommands,
+			options.initialSkillVisibility?.promptHiddenNames,
 		);
 
 		const promptTemplates = await promptTemplatesPromise;
@@ -6013,6 +6018,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
