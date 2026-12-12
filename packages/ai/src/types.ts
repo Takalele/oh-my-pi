@@ -575,6 +575,17 @@ export type OpenAIResponseInclude =
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
+/** Local, live session capabilities. Never serialized as model input or sent through the auth gateway. */
+export interface AcpToolHost {
+	list(): readonly { name: string; description: string; inputSchema: object }[];
+	call(
+		name: string,
+		args: Record<string, unknown>,
+		signal: AbortSignal,
+	): Promise<{ content: (TextContent | ImageContent)[]; isError?: boolean }>;
+	confirm(title: string, input: unknown, signal: AbortSignal): Promise<boolean>;
+}
+
 export interface StreamOptions {
 	temperature?: number;
 	topP?: number;
@@ -889,6 +900,8 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/** Session-owned tools for ACP runtimes that negotiate MCP over HTTP. */
+	acpToolHost?: AcpToolHost;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;

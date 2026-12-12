@@ -61,6 +61,7 @@ let currentLevel = "high";
 let currentModeId = mode === "mode-error" ? "yolo" : "default";
 let promptCount = 0;
 let pendingId: number | string | undefined;
+let bridge: { url: string; headers: { name: string; value: string }[] } | undefined;
 
 async function main(): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin });
@@ -75,6 +76,33 @@ async function main(): Promise<void> {
 		if (msg.id === "exit-barrier") process.exit(1);
 		if (msg.id === "approval" && pendingId !== undefined) {
 			const answer = msg.result?.outcome;
+			if (mode === "bridge" && bridge) {
+				if (answer?.optionId === "allow") {
+					const headers = new Headers({
+						"Content-Type": "application/json",
+						Accept: "application/json, text/event-stream",
+					});
+					for (const header of bridge.headers) headers.set(header.name, header.value);
+					const response = await fetch(bridge.url, {
+						method: "POST",
+						headers,
+						body: JSON.stringify({
+							jsonrpc: "2.0",
+							id: 1,
+							method: "tools/call",
+							params: { name: "skills_read", arguments: { name: "demo" } },
+						}),
+					});
+					const body = await response.text();
+					notify("session/update", {
+						sessionId: "sess-fake-1",
+						update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: body } },
+					});
+				}
+				respond(pendingId, { stopReason: "end_turn" });
+				pendingId = undefined;
+				continue;
+			}
 			const denied = mode === "permission" ? answer?.optionId === "deny" : answer?.outcome === "cancelled";
 			if (denied) respond(pendingId, { stopReason: "end_turn" });
 			else fail(pendingId, -32000, "Unexpected permission response");
@@ -95,6 +123,7 @@ async function main(): Promise<void> {
 				respond(id, {
 					protocolVersion: 1,
 					agentInfo: { name: "fake-agy", version: "1.4.5" },
+					agentCapabilities: { mcpCapabilities: { http: mode === "bridge" } },
 					authMethods:
 						mode === "other-auth"
 							? [{ id: "vertex", name: "Vertex" }]
@@ -112,6 +141,11 @@ async function main(): Promise<void> {
 				}
 				break;
 			case "session/new":
+				if (mode === "bridge" && Array.isArray(params.mcpServers)) bridge = params.mcpServers[0];
+				if (mode === "no-http" && Array.isArray(params.mcpServers) && params.mcpServers.length) {
+					fail(id, -32602, "Unsupported transport");
+					break;
+				}
 				respond(id, {
 					sessionId: "sess-fake-1",
 					modes:
@@ -151,6 +185,27 @@ async function main(): Promise<void> {
 			case "session/prompt": {
 				const sessionId = String(params.sessionId ?? "");
 				promptCount++;
+				if (mode === "bridge") {
+					if (!bridge) {
+						fail(id, -32602, "Missing MCP server");
+						break;
+					}
+					pendingId = id;
+					out({
+						jsonrpc: "2.0",
+						id: "approval",
+						method: "session/request_permission",
+						params: {
+							sessionId,
+							toolCall: { toolCallId: "skill", title: "omp_skills_read", rawInput: { name: "demo" } },
+							options: [
+								{ kind: "allow_once", optionId: "allow", name: "Allow" },
+								{ kind: "reject_once", optionId: "deny", name: "Reject" },
+							],
+						},
+					});
+					break;
+				}
 				if (mode === "permission" || mode === "allow-only") {
 					pendingId = id;
 					const options = [{ kind: "allow_once", optionId: "allow", name: "Allow" }];

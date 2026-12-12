@@ -2,9 +2,8 @@
  * Drives Google's official `antigravity-acp` binary (the ACP Registry release)
  * as an agent-as-model. omp is a plain ACP *client*: it spawns the unmodified
  * server, opens one ACP session per omp chat session, forwards the latest
- * prompt, and renders the agent's own stream back as omp deltas. This is the
- * only ToS-permitted integration shape — no direct Google API surface, no
- * credential handling on omp's side (the binary owns the Google sign-in).
+ * prompt, and renders the agent's own stream back as omp deltas. The binary
+ * owns the Google sign-in. Session tools travel over MCP, not in the prompt.
  *
  * The agent runs its OWN tools (file edits, terminal) inside the session cwd.
  * Their `tool_call`/`tool_call_update` notifications become real `toolCall`
@@ -14,8 +13,7 @@
  * already performed the side effect; running it again would double-apply it).
  * The paired `toolResult` message is built from the update's `rawOutput` and
  * routed through `onToolResult`, exactly like Cursor's exec results.
- * StreamOptions has no interactive approval hook. Reject permission requests;
- * never infer consent from the agent's mode.
+ * Only the session's own MCP tools can request one-time interactive approval.
  */
 import {
 	getAntigravityAcpInstall,
@@ -30,6 +28,7 @@ import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
+	AcpToolHost,
 	AssistantMessage,
 	Context,
 	CursorToolResultHandler,
@@ -45,6 +44,7 @@ import type {
 import { kCursorExecResolved } from "../utils/block-symbols";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { startAcpMcpBridge, type AcpMcpBridge } from "./antigravity-acp-mcp";
 
 export const ANTIGRAVITY_ACP_PROVIDER_ID = "antigravity";
 export const ANTIGRAVITY_ACP_API = "antigravity-acp";
@@ -85,6 +85,10 @@ interface AntigravityAcpSession {
 	connection: AntigravityAcpConnection;
 	closed: boolean;
 	sessionId: string;
+	host?: AcpToolHost;
+	bridge?: AcpMcpBridge;
+	toolTurn?: AbortController;
+	toolNames: string;
 	configOptions: SessionConfigOption[];
 	/** Last wire model id selected through `configOptions`. */
 	selectedModelId?: string;
@@ -146,12 +150,15 @@ function createProviderSession(
 	const session: AntigravityAcpSession = {
 		connection: undefined as unknown as AntigravityAcpConnection,
 		closed: false,
+		toolNames: "",
 		modeIds: [],
 		sessionId: "",
 		configOptions: [],
 		close() {
 			if (session.closed) return;
 			session.closed = true;
+			session.toolTurn?.abort();
+			session.bridge?.close();
 			if (providerSessionState.get(key) === session) providerSessionState.delete(key);
 			session.onClose?.(new Error("The Antigravity server process exited or closed mid-turn."));
 			killProviderSession(session);
@@ -205,6 +212,30 @@ export const streamAntigravityAcp: StreamFunction<"antigravity-acp"> = (
 	return stream;
 };
 
+// Some ACP agents skip request_permission for MCP. Require consent at the actual
+// call boundary too, consuming an identical prior decision at most once per turn.
+function turnToolHost(host: AcpToolHost): AcpToolHost {
+	const grants: { title: string; input: unknown }[] = [];
+	return {
+		list: () => host.list(),
+		async confirm(title, input, signal) {
+			if (!(await host.confirm(title, input, signal)) || signal.aborted) return false;
+			grants.push({ title, input });
+			return true;
+		},
+		async call(name, args, signal) {
+			const title = `omp_${name}`;
+			const grant = grants.findIndex(entry => entry.title === title && Bun.deepEquals(entry.input, args, true));
+			if (grant >= 0) grants.splice(grant, 1);
+			else if (!(await host.confirm(title, args, signal))) {
+				return { isError: true, content: [{ type: "text", text: "Permission denied." }] };
+			}
+			signal.throwIfAborted();
+			return host.call(name, args, signal);
+		},
+	};
+}
+
 async function runAntigravityAcpTurn(
 	model: Model<"antigravity-acp">,
 	context: Context,
@@ -222,14 +253,23 @@ async function runAntigravityAcpTurn(
 	}
 	const existing = getProviderSession(pool, cwd, options.sessionId);
 	if (existing?.onClose) throw new AIError.ConfigurationError("Antigravity already has a turn in progress.");
-	const cold = !existing || !sessionAlive(existing);
+	// The agent discovers its tool catalog at session/new. Never reuse stale grants.
+	const toolNames =
+		options.acpToolHost
+			?.list()
+			.map(tool => tool.name)
+			.join(",") ?? "";
+	const cold = !existing || !sessionAlive(existing) || existing.toolNames !== toolNames;
 	if (cold) existing?.close();
 	const live = cold ? createProviderSession(pool, cwd, options.sessionId) : existing;
+	live.toolNames = toolNames;
+	live.host = options.acpToolHost && turnToolHost(options.acpToolHost);
 	const closed = Promise.withResolvers<never>();
 	live.onClose = closed.reject;
 	let turn: AntigravityAcpTurn | undefined;
 	let cancelTimer: NodeJS.Timeout | undefined;
 	const onAbort = (): void => {
+		live.toolTurn?.abort();
 		if (!turn) {
 			live.close();
 			return;
@@ -253,6 +293,7 @@ async function runAntigravityAcpTurn(
 		if (!sessionAlive(live)) throw new Error("Antigravity ACP session closed before dispatch.");
 		turn = createTurn(state, live, options);
 		live.activeTurn = turn;
+		if (live.bridge) live.toolTurn = new AbortController();
 		live.lastUsedTokens = undefined;
 		const response = await Promise.race([
 			live.connection.connection.prompt({ sessionId: live.sessionId, prompt }),
@@ -269,6 +310,9 @@ async function runAntigravityAcpTurn(
 	} finally {
 		clearTimeout(cancelTimer);
 		abort?.removeEventListener("abort", onAbort);
+		live.toolTurn?.abort();
+		live.toolTurn = undefined;
+		live.host = undefined;
 		live.activeTurn = undefined;
 		live.onClose = undefined;
 	}
@@ -723,7 +767,7 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 	void connection.exited.then(session.close);
 	void connection.connection.closed.then(session.close);
 
-	await connection.connection.initialize({
+	const initialized = await connection.connection.initialize({
 		protocolVersion: 1,
 		clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 		clientInfo: { name: "oh-my-pi", title: "oh-my-pi", version: VERSION },
@@ -742,7 +786,18 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 		throw new AIError.ConfigurationError(`Antigravity sign-in required or failed.${hint}`, { cause: error });
 	}
 
-	const created = await connection.connection.newSession({ cwd, mcpServers: [] });
+	if (session.closed) return;
+	const mcp = initialized.agentCapabilities?.mcpCapabilities;
+	if (session.toolNames && mcp && typeof mcp === "object" && "http" in mcp && mcp.http === true) {
+		session.bridge = startAcpMcpBridge(
+			() => session.host,
+			() => session.toolTurn?.signal,
+		);
+	}
+	const created = await connection.connection.newSession({
+		cwd,
+		mcpServers: session.bridge ? [session.bridge.server] : [],
+	});
 	session.sessionId = created.sessionId;
 	session.configOptions = created.configOptions ?? [];
 	session.currentModeId = created.modes?.currentModeId;
@@ -755,6 +810,25 @@ function antigravityAcpClient(session: AntigravityAcpSession): Client {
 			// Do not make a persistent decision or answer an interaction on the user's behalf.
 			if (session.closed || !session.activeTurn || params.sessionId !== session.sessionId) {
 				return { outcome: { outcome: "cancelled" } };
+			}
+			const host = session.host;
+			const signal = session.toolTurn?.signal;
+			const allow = params.options?.find(option => option.kind === "allow_once");
+			const title = params.toolCall.title;
+			if (
+				host &&
+				signal &&
+				!signal.aborted &&
+				allow &&
+				title &&
+				!params.toolCall.toolCallId.startsWith("interaction_")
+			) {
+				const tool = host.list().find(candidate => title === `omp_${candidate.name}`);
+				if (tool && (await host.confirm(title, params.toolCall.rawInput, signal).catch(() => false))) {
+					if (!signal.aborted && host.list().some(candidate => candidate.name === tool.name)) {
+						return { outcome: { outcome: "selected", optionId: allow.optionId } };
+					}
+				}
 			}
 			const reject = params.options?.find(option => option.kind === "reject_once");
 			if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };

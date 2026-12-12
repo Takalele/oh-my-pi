@@ -16,9 +16,15 @@ The `antigravity` provider drives Google's **official** Antigravity agent throug
 
 omp never reads, proxies, or pools the Google tokens the binary stores, and offers no quota probing — usage comes only from what the agent reports during a turn. `OMP_ANTIGRAVITY_ACP_PATH` points omp at a user-managed `agy_acp_server` binary instead of the managed download.
 
+### OMP tools and skills
+
+With an ACP runtime that advertises HTTP MCP, the interactive chat can discover and call OMP's active MCP tools and read model-visible skills. Try “Use the OMP skills list, then read the skill named …” or “List the OMP MCP tools for …”. No second server configuration is needed. OMP keeps the upstream connections and credentials. Tool results and skill text that you share become visible to the agent.
+
+OMP registers a session-local `omp` server through ACP `session/new`, not through a prompt. It offers `mcp_list` and `mcp_call` for MCP tools, and `skills_list` and `skills_read` for skill instructions and bundled text references. This does not install skills in the standalone Antigravity CLI, execute skill scripts, or provide OMP-only commands to the agent. Native permission requests for these tools require one-time confirmation. An older runtime without HTTP MCP support can still chat without the bridge.
+
 ### Terms of service
 
-The provider's only Antigravity path is the unmodified official `antigravity-acp` binary driven as a **thin ACP client**: omp sends the user's message — never its own system prompt or serialized tool definitions — and the binary keeps its own Google sign-in, system prompt, tools, and session history. omp registers no MCP servers (`mcpServers: []`), extracts no Google credential, and wraps no headless `agy -p` mode. That is the shape the Google AI developer forum replies name as **permitted** for single-user interactive development on a consumer plan — running the official `antigravity-acp` binary with native `oauth-personal` sign-in, model selection limited to the Gemini models in your plan. What Google directs to a `GEMINI_API_KEY` or Gemini Enterprise / `agent-platform` configuration instead: an outer agent harness that injects its own system instructions or serialized tool set, credential extraction/proxying, or account rotation.
+The provider uses the unmodified official `antigravity-acp` binary. OMP sends the user's message without injecting its own system prompt or serializing tool definitions into the message. The binary manages Google sign-in, its system prompt, tools, and session history. OMP neither extracts Google credentials nor wraps headless `agy -p`. The forum discussions below distinguish interactive personal use from automated harnesses. ACP transport support does not by itself establish the terms applicable to every MCP server, skill or account.
 
 While the ACP session stays open, omp sends the new message without replaying earlier turns. When a fresh ACP process takes over an existing chat, omp can supply up to 400,000 characters of earlier user messages and `antigravity` replies as plain text. This includes replies from other Gemini models on the same provider, but excludes tool output and replies from other providers.
 

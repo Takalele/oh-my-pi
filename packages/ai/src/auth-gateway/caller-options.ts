@@ -97,6 +97,7 @@ const OPTION_TIERS = {
 	onSseEvent: "server",
 	onProviderRetry: "server",
 	stallSignal: "server",
+	acpToolHost: "server",
 	execHandlers: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",

@@ -52,6 +52,7 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
+import { createAcpToolHost } from "./acp-tool-host";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import {
@@ -5624,6 +5625,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session.startCacheWarming(streamModel, requestContext, merged);
 				return stream;
 			},
+			acpToolHost: restrictToolNames
+				? undefined
+				: createAcpToolHost({
+						getSession: () => session,
+						getContext: () => toolContextStore.getContext(),
+						canPromptUser: toolSession.canPromptUser === true,
+						sanitizeToolText,
+					}),
 			cursorExecHandlers,
 			getCursorTools: () => (toolSession.toolCommands ? listToolCommands(toolSession.toolCommands) : []),
 			transformToolCallArguments,

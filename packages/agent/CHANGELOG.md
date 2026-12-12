@@ -4,6 +4,7 @@
 
 ### Added
 
+- Agents can provide a session-scoped tool host to ACP clients.
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
 
 ### Fixed

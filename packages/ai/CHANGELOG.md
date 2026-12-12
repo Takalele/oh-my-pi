@@ -15,6 +15,7 @@
 - Fixed `omp usage` showing no data for Synthetic’s weekly-only plans; it now shows weekly credit usage and the next regeneration tick ([#20251](https://github.com/can1357/oh-my-pi/pull/20251) by [@dagurval](https://github.com/dagurval))
 ### Added
 
+- Antigravity ACP clients can offer session tools through the runtime's HTTP MCP support without passing server credentials to the agent.
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
 
 ### Changed

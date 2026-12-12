@@ -2166,6 +2166,7 @@ function mapOptionsForApi<TApi extends Api>(
 				...base,
 				cwd: options?.cwd,
 				reasoning: effort,
+				acpToolHost: options?.acpToolHost,
 				cursorOnToolResult: options?.cursorOnToolResult ?? options?.execHandlers?.onToolResult,
 			});
 		}

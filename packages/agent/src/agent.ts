@@ -211,6 +211,7 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Inspect raw Server-Sent Events from HTTP streaming providers.
 	 */
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
+	acpToolHost?: SimpleStreamOptions["acpToolHost"];
 	/**
 	 * Inspect assistant streaming events before they are emitted to subscribers.
 	 * Use this when abort decisions must happen before buffered events continue flowing.
@@ -501,6 +502,7 @@ export class Agent {
 	#onPayload?: SimpleStreamOptions["onPayload"];
 	#onResponse?: SimpleStreamOptions["onResponse"];
 	#onSseEvent?: SimpleStreamOptions["onSseEvent"];
+	readonly #acpToolHost?: SimpleStreamOptions["acpToolHost"];
 	#onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
 	#onHarmonyLeak?: (event: HarmonyAuditEvent) => void | Promise<void>;
 	#onBeforeYield?: () => Promise<void> | void;
@@ -592,6 +594,7 @@ export class Agent {
 		this.#onPayload = opts.onPayload;
 		this.#onResponse = opts.onResponse;
 		this.#onSseEvent = opts.onSseEvent;
+		this.#acpToolHost = opts.acpToolHost;
 		this.#getToolContext = opts.getToolContext;
 		if (typeof opts.cursorExecHandlers === "function") {
 			const load = opts.cursorExecHandlers;
@@ -2117,6 +2120,7 @@ export class Agent {
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
+			acpToolHost: this.#acpToolHost,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
 			syncContextBeforeModelCall: async (context, signal) => {

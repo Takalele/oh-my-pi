@@ -59,6 +59,60 @@ function useFakeAgent(mode?: string): void {
 }
 
 describe("antigravity-acp provider", () => {
+	it("only shares a skill after a fresh decision for each request in a reused session", async () => {
+		useFakeAgent("bridge");
+		const sessions = new Map<string, ProviderSessionState>();
+		const calls: string[] = [];
+		const approvals: unknown[] = [];
+		try {
+			for (const allow of [true, false]) {
+				const message = await streamAntigravityAcp(model, context, {
+					cwd: configDir,
+					providerSessionState: sessions,
+					acpToolHost: {
+						list: () => [{ name: "skills_read", description: "Read a skill", inputSchema: { type: "object" } }],
+						async confirm(title, args) {
+							approvals.push([title, args]);
+							return allow;
+						},
+						async call(name, args) {
+							calls.push(`${name}:${args.name}`);
+							return { content: [{ type: "text", text: "demo-body" }] };
+						},
+					},
+				}).result();
+				expect(message.stopReason, message.errorMessage).toBe("stop");
+				expect(JSON.stringify(message.content).includes("demo-body")).toBe(allow);
+			}
+			expect(calls).toEqual(["skills_read:demo"]);
+			expect(approvals).toEqual([
+				["omp_skills_read", { name: "demo" }],
+				["omp_skills_read", { name: "demo" }],
+			]);
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
+	it("keeps chat usable without forwarding HTTP MCP to an incompatible agent", async () => {
+		useFakeAgent("no-http");
+		const sessions = new Map<string, ProviderSessionState>();
+		try {
+			const result = await streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				providerSessionState: sessions,
+				acpToolHost: {
+					list: () => [{ name: "skills_list", description: "List skills", inputSchema: { type: "object" } }],
+					confirm: async () => false,
+					call: async () => ({ content: [] }),
+				},
+			}).result();
+			expect(result.stopReason, result.errorMessage).toBe("stop");
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
 	it("rejects overlapping starts and ignores close from a replaced session", async () => {
 		useFakeAgent();
 		const sessions = new Map<string, ProviderSessionState>();
