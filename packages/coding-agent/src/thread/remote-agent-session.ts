@@ -37,6 +37,7 @@
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
@@ -614,7 +615,7 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
 		const usage = this.#view.contextUsage;
-		if (!usage || options?.contextWindow === undefined) return usage;
+		if (!usage || options?.contextWindow === undefined || ownsSessionContext(this.model)) return usage;
 		const contextWindow =
 			Number.isFinite(options.contextWindow) && options.contextWindow > 0 ? options.contextWindow : 0;
 		return { ...usage, contextWindow, percent: contextWindow > 0 ? (usage.tokens / contextWindow) * 100 : 0 };

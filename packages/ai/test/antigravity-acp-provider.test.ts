@@ -4,7 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ANTIGRAVITY_ACP_PATH_ENV } from "@oh-my-pi/pi-utils/antigravity";
-import { streamAntigravityAcp } from "@oh-my-pi/pi-ai/providers/antigravity-acp";
+import {
+	antigravityAcpProviderSessionStateKey,
+	streamAntigravityAcp,
+} from "@oh-my-pi/pi-ai/providers/antigravity-acp";
 import type { Context, Message, Model, ProviderSessionState, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 
 const model: Model<"antigravity-acp"> = buildModel({
@@ -59,6 +62,93 @@ function useFakeAgent(mode?: string): void {
 }
 
 describe("antigravity-acp provider", () => {
+	it("keeps unsolicited context separate from billing and compacts without inheriting chat permissions", async () => {
+		useFakeAgent("compact");
+		const sessions = new Map<string, ProviderSessionState>();
+		let approvals = 0;
+		try {
+			const result = await streamAntigravityAcp(model, context, {
+				cwd: configDir,
+				sessionId: "chat",
+				providerSessionState: sessions,
+				permissionMode: "yolo",
+				acpToolHost: {
+					list: () => [],
+					confirm: async () => false,
+					call: async () => ({ content: [] }),
+					async confirmNative() {
+						approvals++;
+						return true;
+					},
+				},
+			}).result();
+			expect(result.stopReason, result.errorMessage).toBe("stop");
+			expect(result.usage.totalTokens).toBe(0);
+			const state = sessions.get(antigravityAcpProviderSessionStateKey(configDir, "chat"));
+			if (!state?.context) throw new Error("Missing ACP context");
+			const live = state.context;
+			expect(live.usage).toEqual({ used: 700, size: 1000 });
+			expect(live.canCompact).toBe(true);
+			await live.compact();
+			expect(approvals).toBe(0);
+			expect(live.usage).toEqual({ used: 0, size: 900 });
+			expect(live.canCompact).toBe(false);
+			await expect(live.compact()).rejects.toThrow("unavailable");
+			state.close();
+			expect(live.usage).toBeUndefined();
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
+	it("invalidates a pre-compact snapshot when success returns billing but no new usage_update", async () => {
+		useFakeAgent("compact-no-update");
+		const sessions = new Map<string, ProviderSessionState>();
+		const options = { cwd: configDir, providerSessionState: sessions };
+		try {
+			await streamAntigravityAcp(model, context, options).result();
+			const live = sessions.get(antigravityAcpProviderSessionStateKey(configDir, undefined))?.context;
+			if (!live) throw new Error("Missing ACP context");
+			const warm = streamAntigravityAcp(model, context, options);
+			await expect(live.compact()).rejects.toThrow("turn in progress");
+			expect((await warm.result()).usage.totalTokens).toBe(42);
+			expect(live.usage).toEqual({ used: 700, size: 1000 });
+			await live.compact();
+			expect(live.usage).toBeUndefined();
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
+	it("holds exclusive prompt ownership through compact cancellation, then releases it", async () => {
+		useFakeAgent("compact-cancel");
+		const sessions = new Map<string, ProviderSessionState>();
+		const options = { cwd: configDir, providerSessionState: sessions };
+		try {
+			await streamAntigravityAcp(model, context, options).result();
+			const state = sessions.get(antigravityAcpProviderSessionStateKey(configDir, undefined));
+			if (!state?.context) throw new Error("Missing ACP context");
+			const live = state.context;
+			const controller = new AbortController();
+			const pending = live.compact(controller.signal);
+			await expect(live.compact()).rejects.toThrow("turn in progress");
+			const overlap = await streamAntigravityAcp(model, context, options).result();
+			expect(overlap.errorMessage).toContain("turn in progress");
+			controller.abort(new Error("user cancelled"));
+			await expect(pending).rejects.toThrow("user cancelled");
+			await expect(live.compact(controller.signal)).rejects.toThrow("user cancelled");
+			expect((await streamAntigravityAcp(model, context, options).result()).stopReason).toBe("stop");
+			expect(live.usage).toEqual({ used: 700, size: 1000 });
+			const interrupted = live.compact();
+			state.close();
+			await expect(interrupted).rejects.toThrow();
+			expect(live.canCompact).toBe(false);
+			expect(sessions.size).toBe(0);
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
 	it("only shares a skill after a fresh decision for each request in a reused session", async () => {
 		useFakeAgent("bridge");
 		const sessions = new Map<string, ProviderSessionState>();
@@ -188,6 +278,34 @@ describe("antigravity-acp provider", () => {
 		});
 	}
 
+	it("applies live native decisions without MCP, refusing stale, persistent and interaction requests", async () => {
+		useFakeAgent("native");
+		const sessions = new Map<string, ProviderSessionState>();
+		const decisions: unknown[] = [];
+		try {
+			for (const [index, expected] of ["allow", "deny", "deny", "deny", "cancelled", "deny", "deny"].entries()) {
+				const result = await streamAntigravityAcp(model, context, {
+					cwd: configDir,
+					providerSessionState: sessions,
+					acpToolHost: {
+						list: () => [],
+						confirm: async () => false,
+						call: async () => ({ content: [] }),
+						async confirmNative(request) {
+							decisions.push(request.kind);
+							if (index === 2) throw new Error("UI closed");
+							return index !== 1;
+						},
+					},
+				}).result();
+				expect(JSON.stringify(result.content)).toContain(`decision=${expected};turn=${index + 1}`);
+			}
+			expect(decisions).toEqual(["edit", "edit", "edit"]);
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
 	for (const mode of ["other-auth", "permission", "allow-only"]) {
 		it(`uses only personal auth and never grants agent permission: ${mode}`, async () => {
 			useFakeAgent(mode);
@@ -263,6 +381,9 @@ describe("antigravity-acp provider", () => {
 			totalTokens: 42,
 			cost: { total: 0 },
 		});
+		const live = sessions.get(antigravityAcpProviderSessionStateKey(configDir, "omp-session-1"))?.context;
+		expect(live?.usage).toBeUndefined();
+		expect(live?.canCompact).toBe(false);
 		for (const state of sessions.values()) state.close();
 		sessions.clear();
 	});

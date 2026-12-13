@@ -8,10 +8,11 @@ const tools = [
 	{
 		name: "mcp_list",
 		description:
-			"Search active OMP MCP tools by name. Returns exact names, descriptions and input schemas, 10 at a time.",
+			"Search only when an MCP tool is needed. Use server and/or action keywords, e.g. 'codebase memory index repository'. Reuse known names instead of listing again.",
 		inputSchema: {
 			type: "object",
-			properties: { query: { type: "string" }, offset: { type: "integer", minimum: 0 } },
+			properties: { query: { type: "string", minLength: 1 } },
+			required: ["query"],
 			additionalProperties: false,
 		},
 	},
@@ -38,25 +39,30 @@ export function acpMcpTools(
 			const session = getSession();
 			const names = session.getSelectedMCPToolNames();
 			if (method === "mcp_list") {
-				const { query = "", offset = 0 } = args;
-				if (
-					typeof query !== "string" ||
-					typeof offset !== "number" ||
-					!Number.isSafeInteger(offset) ||
-					offset < 0
-				) {
-					return { isError: true, content: [{ type: "text", text: "Invalid search query or offset." }] };
+				const { query } = args;
+				const terms = typeof query === "string" ? query.toLowerCase().match(/[\p{L}\p{N}]+/gu) : undefined;
+				if (!terms?.length || terms.every(term => term === "mcp")) {
+					return { isError: true, content: [{ type: "text", text: "Specify a server or action keyword." }] };
 				}
-				const filter = query.toLowerCase();
-				const matches = names.filter(name => name.toLowerCase().includes(filter));
-				const page = matches.slice(offset, offset + 10).flatMap(name => {
+				const matches = names.filter(name => {
+					const key = name.toLowerCase();
+					return terms.every(term => key.includes(term));
+				});
+				if (matches.length > 10) {
+					const text = JSON.stringify({
+						matches: matches.length,
+						names: matches.slice(0, 30),
+						hint: "Narrow the query to get input schemas.",
+					});
+					return { content: [{ type: "text", text }] };
+				}
+				const page = matches.flatMap(name => {
 					const tool = session.getToolForEvalBridge(name);
 					return tool?.name === name
 						? [{ name, description: tool.description, inputSchema: toolWireSchema(tool) }]
 						: [];
 				});
-				const nextOffset = offset + 10 < matches.length ? offset + 10 : undefined;
-				return { content: [{ type: "text", text: JSON.stringify({ tools: page, nextOffset }) }] };
+				return { content: [{ type: "text", text: JSON.stringify({ tools: page }) }] };
 			}
 			// Use the live, permission-wrapped tool, never a cached server handle or an alias.
 			const { name, arguments: input = {} } = args;

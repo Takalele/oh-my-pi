@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
@@ -78,7 +79,8 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
-		const before = runtime.session.getContextUsage?.()?.tokens;
+		const providerOwned = ownsSessionContext(runtime.session.model);
+		const before = providerOwned ? undefined : runtime.session.getContextUsage?.()?.tokens;
 		const { mode, instructions } = parsed;
 		let result;
 		try {
@@ -108,7 +110,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			await runtime.output(`${label} failed: ${message}`);
 			return;
 		}
-		const after = runtime.session.getContextUsage?.()?.tokens;
+		const after = providerOwned ? undefined : runtime.session.getContextUsage?.()?.tokens;
 		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null
@@ -570,6 +572,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);
 			if (typeof mode !== "string") return usage(mode.error, runtime);
+			if (ownsSessionContext(runtime.session.model)) {
+				return usage("Shake is unsupported for provider-owned context.", runtime);
+			}
 			const result = await runtime.session.shake(mode);
 			const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done");
 			await runtime.output(formatShakeSummary(result, label));

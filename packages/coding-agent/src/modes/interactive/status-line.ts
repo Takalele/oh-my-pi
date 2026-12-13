@@ -23,6 +23,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -693,10 +694,10 @@ export class SessionStatusLine implements StatusLineModel {
 		let contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
 		let tokens = usage?.tokens ?? 0;
 		let percent: number | null =
-			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
+			!usage || usage.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
 		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
-		const predicted = live ? undefined : this.#startupContext;
+		const predicted = live || ownsSessionContext(model) ? undefined : this.#startupContext;
 		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
@@ -722,7 +723,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
 		const collab = this.#collab();
-		const autoCompact = this.#autoCompact();
+		const autoCompact = this.#autoCompact() && !ownsSessionContext(model);
 
 		const advisorOverview = session.getAdvisorStatusOverview?.();
 		const advisorStatuses = advisorOverview?.configured ? advisorOverview.advisors.map(a => a.status) : [];

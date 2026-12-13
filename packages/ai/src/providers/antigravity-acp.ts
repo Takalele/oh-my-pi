@@ -13,7 +13,7 @@
  * already performed the side effect; running it again would double-apply it).
  * The paired `toolResult` message is built from the update's `rawOutput` and
  * routed through `onToolResult`, exactly like Cursor's exec results.
- * Only the session's own MCP tools can request one-time interactive approval.
+ * Permission decisions belong to the live host and apply to one request only.
  */
 import {
 	getAntigravityAcpInstall,
@@ -24,7 +24,7 @@ import {
 } from "@oh-my-pi/pi-utils/antigravity";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import type { Client, ContentBlock, SessionConfigOption, SessionUpdate, ToolCallUpdate } from "@oh-my-pi/pi-utils/acp";
-import { logger, VERSION } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, VERSION } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
@@ -34,6 +34,7 @@ import type {
 	CursorToolResultHandler,
 	Message,
 	Model,
+	ProviderContext,
 	ProviderSessionState,
 	StreamFunction,
 	StreamOptions,
@@ -95,8 +96,10 @@ interface AntigravityAcpSession {
 	/** Mode id currently set, when the agent advertises modes. */
 	currentModeId?: string;
 	modeIds: string[];
-	/** Latest usage_update snapshot (`used` tokens), fallback when the prompt response omits usage. */
-	lastUsedTokens?: number;
+	context: ProviderContext;
+	contextUsage?: ProviderContext["usage"];
+	compactAdvertised: boolean;
+	initialUpdates?: { sessionId: string; update: SessionUpdate }[];
 	/** Turn currently streaming; session/update notifications route to it. */
 	activeTurn?: AntigravityAcpTurn;
 	/** Exclusive owner from before spawn through prompt settlement. */
@@ -127,7 +130,7 @@ interface AntigravityAcpTurn {
 	flushUnfinished(): void;
 }
 
-function antigravityAcpProviderSessionStateKey(cwd: string, sessionId: string | undefined): string {
+export function antigravityAcpProviderSessionStateKey(cwd: string, sessionId: string | undefined): string {
 	return `antigravity-acp\u0000${cwd}\u0000${sessionId ?? ""}`;
 }
 
@@ -154,6 +157,16 @@ function createProviderSession(
 		modeIds: [],
 		sessionId: "",
 		configOptions: [],
+		compactAdvertised: false,
+		context: {
+			get usage() {
+				return sessionAlive(session) ? session.contextUsage : undefined;
+			},
+			get canCompact() {
+				return sessionAlive(session) && session.compactAdvertised;
+			},
+			compact: signal => compactSession(session, signal),
+		},
 		close() {
 			if (session.closed) return;
 			session.closed = true;
@@ -218,7 +231,16 @@ function turnToolHost(host: AcpToolHost): AcpToolHost {
 	const grants: { title: string; input: unknown }[] = [];
 	return {
 		list: () => host.list(),
+		confirmNative: host.confirmNative?.bind(host),
 		async confirm(title, input, signal) {
+			// ACP repeats the flat input inside `arguments` unless that field belongs to the tool itself.
+			if (
+				(title === "omp_mcp_list" || title === "omp_skills_list" || title === "omp_skills_read") &&
+				isRecord(input)
+			) {
+				const { arguments: nested, ...flat } = input;
+				if (isRecord(nested) && Bun.deepEquals(nested, flat, true)) input = flat;
+			}
 			if (!(await host.confirm(title, input, signal)) || signal.aborted) return false;
 			grants.push({ title, input });
 			return true;
@@ -234,6 +256,68 @@ function turnToolHost(host: AcpToolHost): AcpToolHost {
 			return host.call(name, args, signal);
 		},
 	};
+}
+
+/** Chat and slash commands share the wire, but only chat installs a turn and tool host. */
+function beginOperation(live: AntigravityAcpSession, abort?: AbortSignal) {
+	const closed = Promise.withResolvers<never>();
+	live.onClose = closed.reject;
+	let dispatched = false;
+	let cancelTimer: NodeJS.Timeout | undefined;
+	const onAbort = (): void => {
+		live.toolTurn?.abort();
+		if (!dispatched) {
+			live.close();
+			return;
+		}
+		// ACP cancel first: the agent finishes its current step and answers the
+		// prompt with stopReason "cancelled". The kill is the backstop.
+		live.connection.connection.cancel({ sessionId: live.sessionId }).catch(() => {});
+		cancelTimer = setTimeout(() => live.close(), CANCEL_KILL_GRACE_MS);
+	};
+	abort?.addEventListener("abort", onAbort, { once: true });
+	return {
+		closed: closed.promise,
+		prompt(prompt: ContentBlock[]) {
+			abort?.throwIfAborted();
+			if (!sessionAlive(live)) throw new Error("Antigravity ACP session closed before dispatch.");
+			dispatched = true;
+			return Promise.race([
+				live.connection.connection.prompt({ sessionId: live.sessionId, prompt }),
+				closed.promise,
+			]);
+		},
+		[Symbol.dispose]() {
+			clearTimeout(cancelTimer);
+			abort?.removeEventListener("abort", onAbort);
+			live.onClose = undefined;
+		},
+	};
+}
+
+async function compactSession(session: AntigravityAcpSession, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	if (session.onClose) throw new AIError.ConfigurationError("Antigravity already has a turn in progress.");
+	if (!session.context.canCompact) throw new AIError.ConfigurationError("Antigravity /compact is unavailable.");
+	using operation = beginOperation(session, signal);
+	try {
+		// Never inherit an auto-approval mode from the previous chat turn.
+		if (session.currentModeId !== "default") {
+			await Promise.race([applyPermissionMode(session, "default"), operation.closed]);
+		}
+		if (session.currentModeId !== "default" || !session.context.canCompact) {
+			throw new AIError.ConfigurationError("Antigravity /compact is unavailable.");
+		}
+		const before = session.contextUsage;
+		const response = await operation.prompt([{ type: "text", text: "/compact" }]);
+		if (response.stopReason !== "end_turn") throw new Error(`Antigravity /compact stopped: ${response.stopReason}`);
+		// Invalidate only the pre-command reading, not a fresh (even identical) snapshot.
+		if (session.contextUsage === before) session.contextUsage = undefined;
+	} catch (error) {
+		signal?.throwIfAborted();
+		throw error;
+	}
+	signal?.throwIfAborted();
 }
 
 async function runAntigravityAcpTurn(
@@ -264,42 +348,22 @@ async function runAntigravityAcpTurn(
 	const live = cold ? createProviderSession(pool, cwd, options.sessionId) : existing;
 	live.toolNames = toolNames;
 	live.host = options.acpToolHost && turnToolHost(options.acpToolHost);
-	const closed = Promise.withResolvers<never>();
-	live.onClose = closed.reject;
+	using operation = beginOperation(live, abort);
 	let turn: AntigravityAcpTurn | undefined;
-	let cancelTimer: NodeJS.Timeout | undefined;
-	const onAbort = (): void => {
-		live.toolTurn?.abort();
-		if (!turn) {
-			live.close();
-			return;
-		}
-		// ACP cancel first: the agent finishes its current step and answers the
-		// prompt with stopReason "cancelled". The kill is the backstop.
-		live.connection.connection.cancel({ sessionId: live.sessionId }).catch(() => {});
-		cancelTimer = setTimeout(() => live.close(), CANCEL_KILL_GRACE_MS);
-	};
-	abort?.addEventListener("abort", onAbort, { once: true });
 
 	try {
-		if (cold) await Promise.race([startAntigravityAcpSession(live, cwd), closed.promise]);
+		if (cold) await Promise.race([startAntigravityAcpSession(live, cwd), operation.closed]);
 		if (!sessionAlive(live)) throw new AIError.ConfigurationError("Antigravity ACP session could not start.");
-		await Promise.race([applySessionConfig(live, model, options), closed.promise]);
+		await Promise.race([applySessionConfig(live, model, options), operation.closed]);
 		if (live.currentModeId !== (options.permissionMode ?? "default")) {
 			throw new AIError.ConfigurationError("Antigravity permission mode changed before dispatch.");
 		}
 		const prompt = buildPromptBlocks(context, cold);
-		abort?.throwIfAborted();
-		if (!sessionAlive(live)) throw new Error("Antigravity ACP session closed before dispatch.");
 		turn = createTurn(state, live, options);
 		live.activeTurn = turn;
-		if (live.bridge) live.toolTurn = new AbortController();
-		live.lastUsedTokens = undefined;
-		const response = await Promise.race([
-			live.connection.connection.prompt({ sessionId: live.sessionId, prompt }),
-			closed.promise,
-		]);
-		applyUsage(state.output, response.usage, live.lastUsedTokens);
+		if (live.host) live.toolTurn = new AbortController();
+		const response = await operation.prompt(prompt);
+		applyUsage(state.output, response.usage);
 		const cancelled = abort?.aborted || response.stopReason === "cancelled";
 		finishStream(state, turn, cancelled ? "aborted" : mapStopReason(response.stopReason));
 	} catch (error) {
@@ -308,13 +372,10 @@ async function runAntigravityAcpTurn(
 		if (!abort?.aborted) state.output.errorMessage = antigravityAcpErrorText(error);
 		finishStream(state, turn, abort?.aborted ? "aborted" : "error");
 	} finally {
-		clearTimeout(cancelTimer);
-		abort?.removeEventListener("abort", onAbort);
 		live.toolTurn?.abort();
 		live.toolTurn = undefined;
 		live.host = undefined;
 		live.activeTurn = undefined;
-		live.onClose = undefined;
 	}
 }
 
@@ -354,9 +415,6 @@ function createTurn(
 					if (lines) emitThinking(state, `\nPlan:\n${lines}\n`);
 					return;
 				}
-				case "usage_update":
-					session.lastUsedTokens = update.used;
-					return;
 				case "config_option_update":
 					session.configOptions = update.configOptions;
 					return;
@@ -794,11 +852,17 @@ async function startAntigravityAcpSession(session: AntigravityAcpSession, cwd: s
 			() => session.toolTurn?.signal,
 		);
 	}
+	// An agent can advertise commands before session/new returns the ID to match them against.
+	session.initialUpdates = [];
 	const created = await connection.connection.newSession({
 		cwd,
 		mcpServers: session.bridge ? [session.bridge.server] : [],
 	});
 	session.sessionId = created.sessionId;
+	for (const { sessionId, update } of session.initialUpdates) {
+		if (sessionId === session.sessionId) applyContextUpdate(session, update);
+	}
+	session.initialUpdates = undefined;
 	session.configOptions = created.configOptions ?? [];
 	session.currentModeId = created.modes?.currentModeId;
 	session.modeIds = created.modes?.availableModes.map(mode => mode.id) ?? [];
@@ -815,19 +879,22 @@ function antigravityAcpClient(session: AntigravityAcpSession): Client {
 			const signal = session.toolTurn?.signal;
 			const allow = params.options?.find(option => option.kind === "allow_once");
 			const title = params.toolCall.title;
-			if (
-				host &&
-				signal &&
-				!signal.aborted &&
-				allow &&
-				title &&
-				!params.toolCall.toolCallId.startsWith("interaction_")
-			) {
-				const tool = host.list().find(candidate => title === `omp_${candidate.name}`);
-				if (tool && (await host.confirm(title, params.toolCall.rawInput, signal).catch(() => false))) {
-					if (!signal.aborted && host.list().some(candidate => candidate.name === tool.name)) {
-						return { outcome: { outcome: "selected", optionId: allow.optionId } };
+			if (host && signal && !signal.aborted && allow && !params.toolCall.toolCallId.startsWith("interaction_")) {
+				const request = params.toolCall;
+				const tool = session.bridge && host.list().find(candidate => title === `omp_${candidate.name}`);
+				const command = isRecord(request.rawInput) && typeof request.rawInput.CommandLine === "string";
+				let approved = false;
+				try {
+					if (tool && title && !command && (!request.kind || request.kind === "other")) {
+						approved = await host.confirm(title, request.rawInput, signal);
+					} else if (!title?.startsWith("omp_") && host.confirmNative) {
+						approved = await host.confirmNative(request, signal);
 					}
+				} catch {
+					// A failed policy lookup or closed dialog is not consent.
+				}
+				if (approved && !signal.aborted && (!tool || host.list().some(candidate => candidate.name === tool.name))) {
+					return { outcome: { outcome: "selected", optionId: allow.optionId } };
 				}
 			}
 			const reject = params.options?.find(option => option.kind === "reject_once");
@@ -835,20 +902,37 @@ function antigravityAcpClient(session: AntigravityAcpSession): Client {
 			return { outcome: { outcome: "cancelled" } };
 		},
 		sessionUpdate(params) {
-			if (session.closed || params.sessionId !== session.sessionId) return;
-			if (params.update.sessionUpdate === "current_mode_update") session.currentModeId = params.update.currentModeId;
-			session.activeTurn?.onUpdate(params.update);
+			if (!session.closed && session.initialUpdates) {
+				const kind = params.update.sessionUpdate;
+				if (kind === "usage_update" || kind === "available_commands_update") session.initialUpdates.push(params);
+				return;
+			}
+			if (session.closed || !session.sessionId || params.sessionId !== session.sessionId) return;
+			const update = params.update;
+			if (update.sessionUpdate === "usage_update" || update.sessionUpdate === "available_commands_update") {
+				applyContextUpdate(session, update);
+				return;
+			}
+			if (update.sessionUpdate === "current_mode_update") session.currentModeId = update.currentModeId;
+			session.activeTurn?.onUpdate(update);
 		},
 	};
 }
 
-/** Model + thought-level selection, re-applied every turn (cheap when unchanged). */
-async function applySessionConfig(
-	session: AntigravityAcpSession,
-	model: Model<"antigravity-acp">,
-	options: AntigravityAcpOptions,
-): Promise<void> {
-	const modeId = options.permissionMode ?? "default";
+function applyContextUpdate(session: AntigravityAcpSession, update: SessionUpdate): void {
+	if (update.sessionUpdate === "usage_update") {
+		const { used, size } = update;
+		if (Number.isSafeInteger(used) && Number.isSafeInteger(size) && size > 0 && used >= 0 && used <= size) {
+			session.contextUsage = Object.freeze({ used, size });
+		}
+	} else if (update.sessionUpdate === "available_commands_update") {
+		session.compactAdvertised =
+			Array.isArray(update.availableCommands) &&
+			update.availableCommands.some(command => command?.name === "compact");
+	}
+}
+
+async function applyPermissionMode(session: AntigravityAcpSession, modeId: AntigravityPermissionMode): Promise<void> {
 	if (!session.modeIds.includes(modeId)) {
 		throw new AIError.ConfigurationError(`Antigravity permission mode '${modeId}' is unavailable.`);
 	}
@@ -860,7 +944,15 @@ async function applySessionConfig(
 			throw new AIError.ConfigurationError(`Could not set Antigravity permission mode '${modeId}'.`, { cause });
 		}
 	}
+}
 
+/** Model + thought-level selection, re-applied every turn (cheap when unchanged). */
+async function applySessionConfig(
+	session: AntigravityAcpSession,
+	model: Model<"antigravity-acp">,
+	options: AntigravityAcpOptions,
+): Promise<void> {
+	await applyPermissionMode(session, options.permissionMode ?? "default");
 	const modelOption = session.configOptions.find(option => option.id === "model" && option.type === "select");
 	if (!modelOption || modelOption.type !== "select") return;
 	const choices = modelOption.options.map(option => option.value);
@@ -1088,7 +1180,7 @@ function mapStopReason(reason: string): "stop" | "length" {
 	return reason === "max_tokens" ? "length" : "stop";
 }
 
-function applyUsage(output: AssistantMessage, usage: unknown, lastUsedTokens: number | undefined): void {
+function applyUsage(output: AssistantMessage, usage: unknown): void {
 	if (usage && typeof usage === "object") {
 		const u = usage as {
 			inputTokens?: number | null;
@@ -1108,14 +1200,6 @@ function applyUsage(output: AssistantMessage, usage: unknown, lastUsedTokens: nu
 			cacheWrite,
 			totalTokens: u.totalTokens ?? input + outputTokens + cacheRead + cacheWrite,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		return;
-	}
-	if (lastUsedTokens !== undefined) {
-		output.usage = {
-			...output.usage,
-			input: lastUsedTokens,
-			totalTokens: lastUsedTokens,
 		};
 	}
 }

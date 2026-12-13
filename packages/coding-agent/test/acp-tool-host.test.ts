@@ -2,7 +2,9 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AcpToolHost } from "@oh-my-pi/pi-ai/types";
+import { createAcpToolHost } from "../src/acp-tool-host";
 import { createNoOpUIContext } from "../src/extensibility/extensions/noop-ui-context";
+import { Settings } from "../src/config/settings";
 import type { AgentSession } from "../src/session/agent-session";
 import { initTheme } from "../src/ui/theme/service";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -56,10 +58,150 @@ describe("ACP session host", () => {
 		expect((await host.call("skills_list", {}, signal)).isError).toBe(true);
 	});
 
-	it("only dispatches selected MCP tools and refuses builtin names and malformed inputs", async () => {
+	describe("native permissions", () => {
+		const toolNames = ["read", "edit", "write", "bash"];
+		const { signal } = new AbortController();
+		const toolCallId = "native";
+		const read = { toolCallId, kind: "read", rawInput: { AbsolutePath: "demo.ts" } } as const;
+		const edit = {
+			toolCallId,
+			kind: "edit",
+			title: "Run edit_file?",
+			rawInput: { TargetFile: "demo.ts", ReplacementContent: "demo" },
+		} as const;
+		const write = { ...edit, rawInput: { TargetFile: "demo.ts", CodeContent: "demo" } };
+		const remove = { toolCallId, kind: "delete" as const, locations: [{ path: "demo.ts" }] };
+		const execute = { toolCallId, kind: "execute", rawInput: { CommandLine: "echo hello" } } as const;
+		const other = { toolCallId, kind: "other", title: "omp_skills_list" } as const;
+
+		it.each(["default", "always-ask", "write", "yolo"])("applies %s without a UI", async mode => {
+			const settings = Settings.isolated(mode === "default" ? {} : { "tools.approvalMode": mode });
+			const session = await kit.start({ settings, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			expect(await confirm(read, signal)).toBe(true);
+			for (const request of [edit, write, remove]) {
+				expect(await confirm(request, signal)).toBe(mode === "write" || mode === "yolo");
+			}
+			expect(await confirm(execute, signal)).toBe(mode === "yolo");
+			expect(await confirm(other, signal)).toBe(false);
+		});
+
+		it("requires enabled tools and rejects conflicting or missing targets even in yolo", async () => {
+			const session = await kit.start({ settings: Settings.isolated({ "tools.approvalMode": "yolo" }), toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			expect(await confirm({ ...execute, rawInput: {} }, signal)).toBe(false);
+			expect(await confirm({ ...execute, rawInput: { command: "echo hi", CommandLine: "pwd" } }, signal)).toBe(
+				false,
+			);
+			expect(await confirm({ ...edit, locations: [{ path: "other.ts" }] }, signal)).toBe(false);
+			expect(await confirm({ ...read, rawInput: { path: "demo.ts", command: "pwd" } }, signal)).toBe(false);
+			await session.setActiveToolsByName(["read"]);
+			expect(await confirm(read, signal)).toBe(true);
+			for (const request of [edit, write, remove, execute]) expect(await confirm(request, signal)).toBe(false);
+		});
+
+		it("honors bash patterns and restricted file and working directories in yolo", async () => {
+			const settings = Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"tools.restrictedFolders": [kit.dir.join("private")],
+				"bash.patterns": [{ match: "echo hello", approval: "deny" }],
+			});
+			const session = await kit.start({ settings, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			const path = "private/file";
+			expect(await confirm(execute, signal)).toBe(false);
+			expect(await confirm({ ...execute, rawInput: { command_line: "pwd" } }, signal)).toBe(true);
+			expect(await confirm({ ...execute, rawInput: { command: "pwd", Cwd: "private" } }, signal)).toBe(false);
+			expect(await confirm({ ...read, rawInput: { file_path: path } }, signal)).toBe(false);
+			expect(await confirm({ ...edit, rawInput: { TargetFile: path } }, signal)).toBe(false);
+			expect(await confirm({ ...write, rawInput: { path, content: "demo" } }, signal)).toBe(false);
+			expect(await confirm({ ...remove, locations: [{ path }] }, signal)).toBe(false);
+		});
+
+		it("never prompts on deny and requires explicit live consent on prompt or unknown", async () => {
+			const settings = Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"tools.approval": { edit: "deny", bash: "deny", write: "prompt" },
+			});
+			const { session, setToolUIContext } = await kit.create({ settings, hasUI: true, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			const ui = createNoOpUIContext(() => false);
+			let dialogs = 0;
+			ui.confirm = async () => {
+				dialogs++;
+				return true;
+			};
+			setToolUIContext(ui, false);
+			expect(await confirm(write, signal)).toBe(false);
+			setToolUIContext(ui, true);
+			for (const request of [edit, remove, execute]) expect(await confirm(request, signal)).toBe(false);
+			expect(dialogs).toBe(0);
+			expect(await confirm(write, signal)).toBe(true);
+			expect(await confirm(other, signal)).toBe(true);
+			expect(dialogs).toBe(2);
+			const controller = new AbortController();
+			const pending = confirm(write, controller.signal);
+			controller.abort();
+			expect(await pending).toBe(false);
+			await session.dispose();
+			expect(await confirm(read, signal)).toBe(false);
+		});
+
+		it("requires interactive consent for provider safety checks even with auto-approval", async () => {
+			const session = await kit.start({ toolNames });
+			const ui = createNoOpUIContext(() => false);
+			let hasUI = false;
+			let details = "";
+			ui.confirm = async (_, message) => {
+				details = message;
+				return true;
+			};
+			const host = createAcpToolHost({
+				getSession: () => session,
+				getContext: () => ({
+					sessionManager: session.sessionManager,
+					modelRegistry: kit.modelRegistry,
+					model: session.model,
+					isIdle: () => !session.isStreaming,
+					hasQueuedMessages: () => session.agent.hasQueuedMessages(),
+					abort: () => void session.abort(),
+					settings: session.settings,
+					autoApprove: true,
+					ui,
+					hasUI,
+					toolCall: {
+						batchId: "batch",
+						index: 0,
+						total: 1,
+						toolCalls: [{ id: toolCallId, name: "read" }],
+						providerMetadata: {
+							type: "computer",
+							providerItemId: toolCallId,
+							actions: [],
+							pendingSafetyChecks: [{ id: "check", message: "Review this action" }],
+						},
+					},
+				}),
+				canPromptUser: true,
+				sanitizeToolText: text => text,
+			});
+			expect(await host.confirmNative!(read, signal)).toBe(false);
+			expect(details).toBe("");
+			hasUI = true;
+			expect(await host.confirmNative!(read, signal)).toBe(true);
+			expect(details).toContain("Review this action");
+		});
+	});
+
+	it.each(["allow", "deny", "prompt"] as const)("enforces MCP policy %s in yolo", async policy => {
 		const name = "mcp__fixture_ping";
 		let invoked = 0;
-		const session = await kit.start({
+		const { session, setToolUIContext } = await kit.create({
+			hasUI: true,
+			settings: Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"tools.approval": policy === "allow" ? {} : { [name]: policy },
+			}),
 			mcpTools: [
 				{
 					name,
@@ -77,7 +219,31 @@ describe("ACP session host", () => {
 		});
 		const host = (await requestHost(session))!;
 		const { signal } = new AbortController();
-		const listed = await host.call("mcp_list", { query: "fixture" }, signal);
+		let dialogs = 0;
+		const ui = createNoOpUIContext(() => false);
+		ui.confirm = async () => {
+			dialogs++;
+			return false;
+		};
+		ui.select = async () => {
+			dialogs++;
+			return undefined;
+		};
+		setToolUIContext(ui, true);
+		expect(await host.confirm("omp_mcp_list", { query: "fixture" }, signal)).toBe(true);
+		const args = { name, arguments: { text: "hello" } };
+		expect(await host.confirm("omp_mcp_call", args, signal)).toBe(policy !== "deny");
+		if (policy !== "allow") {
+			await expect(host.call("mcp_call", args, signal)).rejects.toThrow();
+			expect(invoked).toBe(0);
+			return;
+		}
+		for (const offset of [0, 10, 20]) {
+			const unfiltered = await host.call("mcp_list", { offset }, signal);
+			expect(unfiltered.isError).toBe(true);
+			expect(JSON.stringify(unfiltered.content)).not.toContain(name);
+		}
+		const listed = await host.call("mcp_list", { query: "Fixture ping" }, signal);
 		expect(JSON.stringify(listed.content)).toContain(name);
 		for (const other of ["bash", "mcp__unknown_ping"]) {
 			expect((await host.call("mcp_call", { name: other }, signal)).isError).toBe(true);
@@ -86,6 +252,32 @@ describe("ACP session host", () => {
 		const result = await host.call("mcp_call", { name, arguments: { text: "hello" } }, signal);
 		expect(JSON.stringify(result.content)).toContain("pong");
 		expect(invoked).toBe(1);
+		expect(dialogs).toBe(0);
+	});
+
+	it("honors read policies even in yolo without asking for unrelated operations", async () => {
+		const { session, setToolUIContext } = await kit.create({
+			hasUI: true,
+			skills,
+			settings: Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"tools.approval": { omp_mcp_list: "deny", omp_skills_read: "prompt" },
+			}),
+		});
+		const host = (await requestHost(session))!;
+		const ui = createNoOpUIContext(() => false);
+		let dialogs = 0;
+		ui.confirm = async () => {
+			dialogs++;
+			return false;
+		};
+		setToolUIContext(ui, true);
+		const { signal } = new AbortController();
+		expect(await host.confirm("omp_skills_list", {}, signal)).toBe(true);
+		expect(await host.confirm("omp_mcp_list", { query: "fixture" }, signal)).toBe(false);
+		expect(dialogs).toBe(0);
+		expect(await host.confirm("omp_skills_read", { name: "guide" }, signal)).toBe(false);
+		expect(dialogs).toBe(1);
 	});
 
 	it("consults the live UI, limits untrusted text and ignores consent after cancellation", async () => {

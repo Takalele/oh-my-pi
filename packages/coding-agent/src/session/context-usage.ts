@@ -4,6 +4,7 @@ import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-age
 import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
 import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
 import { stripSchemaDescriptions, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 
 type ContextTool = Pick<AiTool, "name" | "description" | "parameters" | "examples">;
 
@@ -40,6 +41,7 @@ export interface ContextUsageSession extends NonMessageTokenSource {
 	readonly messages?: AgentMessage[];
 	getContextBreakdown?():
 		| {
+				contextWindow: number;
 				messagesTokens: number;
 				skillsTokens: number;
 				instructionFilesTokens: number;
@@ -524,9 +526,20 @@ export function computeNonMessageBreakdown(
 export function computeContextBreakdown(session: ContextUsageSession, options: ContextUsageOptions): ContextBreakdown {
 	const model = session.model;
 	const tokenizer = session.agent.tokenizer;
-	const contextWindow = model?.contextWindow ?? 0;
-
 	const breakdown = typeof session.getContextBreakdown === "function" ? session.getContextBreakdown() : undefined;
+	if (ownsSessionContext(model)) {
+		const contextWindow = breakdown?.contextWindow ?? 0;
+		const usedTokens = breakdown?.usedTokens ?? 0;
+		return {
+			model,
+			contextWindow,
+			usedTokens,
+			categories: [{ id: "messages", label: "Provider context", tokens: usedTokens }],
+			autoCompactBufferTokens: 0,
+			freeTokens: Math.max(0, contextWindow - usedTokens),
+		};
+	}
+	const contextWindow = breakdown?.contextWindow ?? model?.contextWindow ?? 0;
 
 	let messagesTokens = 0;
 	let skillsTokens = 0;

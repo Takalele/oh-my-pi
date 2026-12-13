@@ -103,6 +103,21 @@ async function main(): Promise<void> {
 				pendingId = undefined;
 				continue;
 			}
+			if (mode === "native") {
+				notify("session/update", {
+					sessionId: "sess-fake-1",
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: {
+							type: "text",
+							text: `decision=${answer?.optionId ?? answer?.outcome};turn=${promptCount}`,
+						},
+					},
+				});
+				respond(pendingId, { stopReason: "end_turn" });
+				pendingId = undefined;
+				continue;
+			}
 			const denied = mode === "permission" ? answer?.optionId === "deny" : answer?.outcome === "cancelled";
 			if (denied) respond(pendingId, { stopReason: "end_turn" });
 			else fail(pendingId, -32000, "Unexpected permission response");
@@ -146,6 +161,12 @@ async function main(): Promise<void> {
 					fail(id, -32602, "Unsupported transport");
 					break;
 				}
+				if (mode.startsWith("compact")) {
+					notify("session/update", {
+						sessionId: "sess-fake-1",
+						update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] },
+					});
+				}
 				respond(id, {
 					sessionId: "sess-fake-1",
 					modes:
@@ -167,6 +188,13 @@ async function main(): Promise<void> {
 				const value = String(params.value ?? "");
 				if (configId === "model") currentModel = value;
 				if (configId === "thinking_level") currentLevel = value;
+				if (mode.startsWith("compact")) {
+					// No active turn during configuration.
+					notify("session/update", {
+						sessionId: params.sessionId,
+						update: { sessionUpdate: "usage_update", used: 700, size: 1000 },
+					});
+				}
 				respond(id, { configOptions: configOptions(currentModel, currentLevel) });
 				break;
 			}
@@ -185,6 +213,75 @@ async function main(): Promise<void> {
 			case "session/prompt": {
 				const sessionId = String(params.sessionId ?? "");
 				promptCount++;
+				if (mode.startsWith("compact")) {
+					if (promptCount === 1) {
+						for (const [used, size] of [
+							[-1, 1000],
+							[1.5, 1000],
+							[0, 0],
+							[101, 100],
+							["5", 10],
+						]) {
+							notify("session/update", { sessionId, update: { sessionUpdate: "usage_update", used, size } });
+						}
+						notify("session/update", {
+							sessionId: "foreign",
+							update: { sessionUpdate: "usage_update", used: 2, size: 3 },
+						});
+						notify("session/update", {
+							sessionId: "foreign",
+							update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+						});
+						respond(id, { stopReason: "end_turn" });
+						break;
+					}
+					const blocks = params.prompt;
+					if (Array.isArray(blocks) && blocks[0]?.text === "/compact") {
+						if (
+							blocks.length !== 1 ||
+							blocks[0].type !== "text" ||
+							currentModeId !== "default" ||
+							sessionId !== "sess-fake-1"
+						) {
+							fail(id, -32602, "Unexpected compact dispatch");
+							break;
+						}
+						if (mode === "compact-cancel") {
+							pendingId = id;
+							break;
+						}
+						if (mode === "compact-no-update") {
+							respond(id, {
+								stopReason: "end_turn",
+								usage: { inputTokens: 7, outputTokens: 1, totalTokens: 8 },
+							});
+							break;
+						}
+						notify("session/update", {
+							sessionId,
+							update: { sessionUpdate: "usage_update", used: 0, size: 900 },
+						});
+						notify("session/update", {
+							sessionId,
+							update: {
+								sessionUpdate: "available_commands_update",
+								availableCommands: [{ name: "compact-all" }],
+							},
+						});
+						pendingId = id;
+						out({
+							jsonrpc: "2.0",
+							id: "approval",
+							method: "session/request_permission",
+							params: {
+								sessionId,
+								toolCall: { toolCallId: "compact-edit", title: "Edit?", kind: "edit" },
+								options: [{ kind: "allow_once", optionId: "allow", name: "Allow" }],
+							},
+						});
+						break;
+					}
+				}
 				if (mode === "bridge") {
 					if (!bridge) {
 						fail(id, -32602, "Missing MCP server");
@@ -197,11 +294,39 @@ async function main(): Promise<void> {
 						method: "session/request_permission",
 						params: {
 							sessionId,
-							toolCall: { toolCallId: "skill", title: "omp_skills_read", rawInput: { name: "demo" } },
+							toolCall: {
+								toolCallId: "skill",
+								title: "omp_skills_read",
+								rawInput: { arguments: { name: "demo" }, name: "demo" },
+							},
 							options: [
 								{ kind: "allow_once", optionId: "allow", name: "Allow" },
 								{ kind: "reject_once", optionId: "deny", name: "Reject" },
 							],
+						},
+					});
+					break;
+				}
+				if (mode === "native") {
+					pendingId = id;
+					const options = [
+						{ kind: "allow_always", optionId: "always", name: "Always allow" },
+						{ kind: "reject_once", optionId: "deny", name: "Reject" },
+					];
+					if (promptCount !== 6) options.push({ kind: "allow_once", optionId: "allow", name: "Allow" });
+					out({
+						jsonrpc: "2.0",
+						id: "approval",
+						method: "session/request_permission",
+						params: {
+							sessionId: promptCount === 5 ? "foreign" : sessionId,
+							toolCall: {
+								toolCallId: promptCount === 4 ? "interaction_1" : "native-edit",
+								title: promptCount === 7 ? "omp_mcp_list" : "Run edit_file?",
+								kind: "edit",
+								rawInput: { TargetFile: "demo.ts", ReplacementContent: "demo" },
+							},
+							options,
 						},
 					});
 					break;

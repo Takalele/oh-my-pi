@@ -7,6 +7,8 @@ import {
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import type { ProviderContext } from "@oh-my-pi/pi-ai/types";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -50,6 +52,7 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
+	providerContext(): ProviderContext | undefined;
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -376,7 +379,24 @@ export class SessionStatsTracker {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined {
-		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const model = this.#host.model();
+		if (ownsSessionContext(model)) {
+			const usage = this.#host.providerContext()?.usage;
+			if (!usage) return undefined;
+			// The runtime reports one total, not a split of the local replay prompt.
+			return {
+				contextWindow: usage.size,
+				anchored: true,
+				usedTokens: usage.used,
+				systemPromptTokens: 0,
+				systemToolsTokens: 0,
+				systemContextTokens: 0,
+				instructionFilesTokens: 0,
+				skillsTokens: 0,
+				messagesTokens: usage.used,
+			};
+		}
+		const rawContextWindow = options?.contextWindow ?? model?.contextWindow ?? 0;
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
 		const tokenizer = this.#tokenizer;
 		const revision = this.#host.session.settings?.revision;
@@ -404,7 +424,13 @@ export class SessionStatsTracker {
 
 	/** Returns current context tokens, capacity, and percentage. */
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
-		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const model = this.#host.model();
+		if (ownsSessionContext(model)) {
+			const usage = this.#host.providerContext()?.usage;
+			if (!usage) return undefined;
+			return { tokens: usage.used, contextWindow: usage.size, percent: (usage.used / usage.size) * 100 };
+		}
+		const rawContextWindow = options?.contextWindow ?? model?.contextWindow ?? 0;
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
 		const tokenizer = this.#tokenizer;
 		const current = this.#currentNonMessageSnapshot(tokenizer);

@@ -39,3 +39,8 @@ export function resolveCatalogPolicy(
 export function isInteractiveOnly(model: CatalogPolicyInputs | undefined): boolean {
 	return model !== undefined && resolveCatalogPolicy(model).interactiveOnly === true;
 }
+
+/** Local history edits cannot reclaim tokens in a provider-owned conversation. */
+export function ownsSessionContext(model: CatalogPolicyInputs | undefined): boolean {
+	return model !== undefined && resolveCatalogPolicy(model).ownsSessionContext === true;
+}

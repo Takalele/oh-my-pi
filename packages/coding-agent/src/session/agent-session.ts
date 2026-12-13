@@ -96,7 +96,11 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { isInteractiveOnly, resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import {
+	isInteractiveOnly,
+	ownsSessionContext,
+	resolveCatalogPolicy,
+} from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -644,6 +648,7 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
+import { providerContext } from "./provider-context";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
@@ -3014,6 +3019,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
 			model: () => this.model,
+			providerContext: () =>
+				providerContext(this.#providerSessionState, this.model, this.sessionManager.getCwd(), this.sessionId),
 		};
 		this.#stats = new SessionStatsTracker(statsHost);
 		const memoryHost: SessionMemoryHost = {
@@ -6497,6 +6504,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#prunedTerminalFailure = msg;
 				this.#recovery.removeAssistantMessageFromActiveContext(msg);
 			} else if (
+				ownsSessionContext(this.model) ||
 				!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0) ||
 				// Compaction never runs for it, so overflow wording on it gets no continuation either.
 				AIError.isSignedContentRejection(this.model?.api, msg)
@@ -9410,6 +9418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followupQuery?: string;
 		trigger?: IdleCompactionTrigger;
 	}): Promise<void> {
+		if (ownsSessionContext(this.model)) return;
 		// A paused run is waiting, not idle, and so is a session a background job,
 		// child agent or peer message is about to wake. Idle compaction is a stop-time
 		// pass like the todo reminder and session_stop hook — defer it until nothing can

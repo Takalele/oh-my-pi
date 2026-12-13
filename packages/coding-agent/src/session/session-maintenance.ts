@@ -72,6 +72,7 @@ import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -159,6 +160,7 @@ import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
+import { providerContext } from "./provider-context";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
@@ -1219,6 +1221,7 @@ export class SessionMaintenance {
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
 	 */
 	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
+		if (ownsSessionContext(this.#model)) throw new Error("Shake is unsupported for provider-owned context.");
 		const manager = this.#host.sessionManager;
 		const leaf = manager.getLeafId();
 		const revision = manager.bodyRevision;
@@ -1477,6 +1480,7 @@ export class SessionMaintenance {
 	 * {@link SPOTLIGHT_PROBE_RETRY_MS}.
 	 */
 	probeSpotlightAccess(): void {
+		if (ownsSessionContext(this.#model)) return;
 		if (this.#spotlightProbe || Date.now() < this.#spotlightProbeRetryAt) return;
 		const client = this.#spotlightClient();
 		this.#spotlightProbe = client.probeAccess().finally(() => {
@@ -1559,6 +1563,7 @@ export class SessionMaintenance {
 
 	/** One-shot, artifact-backed mechanical reduction for a pre-output Responses body-read timeout. */
 	async shakeForRequestBodyReadTimeout(generation: number): Promise<boolean> {
+		if (ownsSessionContext(this.#model)) return false;
 		const settings = this.#compactionSettings;
 		if (!settings.enabled || !resolveCompactionMethodOrder(settings.methodOrder).includes("shake")) return false;
 		const isCurrent = () => !this.#host.isDisposed() && this.#host.promptGeneration() === generation;
@@ -1600,6 +1605,58 @@ export class SessionMaintenance {
 		}
 	}
 
+	/** The provider edits its own context. Never interrupt a turn or rewrite the local transcript. */
+	async #compactProviderContext(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		const controller = new AbortController();
+		const signal = options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+		const cleanup = Promise.withResolvers<void>();
+		this.#compactionAbortController = controller;
+		this.#manualCompactionCleanup = cleanup.promise;
+		let started = false;
+		try {
+			signal.throwIfAborted();
+			const model = this.#model;
+			const sessionId = this.#host.sessionId();
+			const cwd = this.#host.sessionManager.getCwd();
+			if (options?.mode || customInstructions || options?.internalGuidance) {
+				throw new Error("This provider supports only /compact without a mode or focus instructions.");
+			}
+			if (this.#host.isStreaming() || this.#host.isSessionTransitioning() || this.#host.isDisposed()) {
+				throw new Error("Wait until the provider session is idle before running /compact.");
+			}
+			started = true;
+			await this.#emitLifecycleEvent({ type: "manual_compaction_start" }, false);
+			signal.throwIfAborted();
+			if (
+				model !== this.#model ||
+				sessionId !== this.#host.sessionId() ||
+				cwd !== this.#host.sessionManager.getCwd()
+			) {
+				throw new CompactionCancelledError("Conversation changed before /compact ran");
+			}
+			const context = providerContext(this.#host.providerSessionState, model, cwd, sessionId);
+			if (!context?.canCompact) throw new Error("/compact is unsupported by the current provider session.");
+			const tokensBefore = context.usage?.used ?? 0;
+			await context.compact(signal);
+			const result = { summary: "", firstKeptEntryId: "", tokensBefore };
+			started = false;
+			await this.#emitManualCompactionEnd(result, undefined, false);
+			options?.onComplete?.(result);
+			return result;
+		} catch (error) {
+			const err = signal.aborted
+				? new CompactionCancelledError(undefined, { cause: signal.reason })
+				: toError(error);
+			if (started) await this.#emitManualCompactionEnd(undefined, err, signal.aborted);
+			options?.onError?.(err);
+			throw err;
+		} finally {
+			this.#compactionAbortController = undefined;
+			this.#manualCompactionCleanup = undefined;
+			cleanup.resolve();
+		}
+	}
+
 	/**
 	 * Manually compact context. Foreground modes interrupt the current turn;
 	 * background modes prepare against a snapshot and apply at a safe boundary.
@@ -1617,6 +1674,11 @@ export class SessionMaintenance {
 		retryController?: AbortController,
 		onCommitted?: () => void,
 	): Promise<CompactionResult> {
+		if (ownsSessionContext(this.#model)) {
+			if (retryController) throw new CompactionCancelledError();
+			if (this.isCompacting || this.isBackgroundCompacting) throw new Error("Compaction already in progress");
+			return this.#compactProviderContext(customInstructions, options);
+		}
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
 		const background = compactMode?.background === true;
@@ -2814,6 +2876,7 @@ export class SessionMaintenance {
 		followupQuery?: string;
 		trigger?: IdleCompactionTrigger;
 	}): Promise<void> {
+		if (ownsSessionContext(this.#model)) return;
 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
 			return;
 		}
@@ -2896,6 +2959,7 @@ export class SessionMaintenance {
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
+		if (ownsSessionContext(this.#model)) return;
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) {
@@ -2989,6 +3053,7 @@ export class SessionMaintenance {
 	 * blocking semantics.
 	 */
 	#bridgeMethod(): "remote" | "handoff" | undefined {
+		if (ownsSessionContext(this.#model)) return undefined;
 		if (this.#host.isDisposed() || this.#usesExperimentalContextManagement()) return undefined;
 		const settings = this.#compactionSettings;
 		if (!settings.enabled || settings.asyncEnabled === false || settings.midTurnEnabled === false) return undefined;
@@ -3075,6 +3140,7 @@ export class SessionMaintenance {
 	 * extension must keep exact blocking semantics.
 	 */
 	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
+		if (ownsSessionContext(this.#model)) return false;
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
@@ -3657,7 +3723,7 @@ export class SessionMaintenance {
 	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
 	getPendingColdCompaction(): PendingColdCompaction | undefined {
 		const model = this.#model;
-		if (!model) return undefined;
+		if (!model || ownsSessionContext(model)) return undefined;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 		const compactionSettings = this.#compactionSettings;
@@ -3693,6 +3759,7 @@ export class SessionMaintenance {
 		options?: { followupQuery?: string; isUserTurn?: boolean },
 	): Promise<void> {
 		const model = this.#model;
+		if (ownsSessionContext(model)) return;
 		let modelSwitched = false;
 		let suppressed = false;
 		if (options?.isUserTurn) {
@@ -3821,6 +3888,7 @@ export class SessionMaintenance {
 		signal: AbortSignal | undefined,
 		context: AgentTurnEndContext | undefined,
 	): Promise<void> {
+		if (ownsSessionContext(this.#model)) return;
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
 
 		const ready = this.#readyCompaction;
@@ -4030,6 +4098,7 @@ export class SessionMaintenance {
 		skipAbortedCheck = true,
 		autoContinue = true,
 	): Promise<CompactionCheckResult> {
+		if (ownsSessionContext(this.#model)) return COMPACTION_CHECK_NONE;
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
 		// A signed-content 400 fails the same way however short the request gets (#15377).
@@ -4641,13 +4710,14 @@ export class SessionMaintenance {
 		contextWindow: number,
 		signal?: AbortSignal,
 	): Promise<Model | undefined> {
+		if (ownsSessionContext(currentModel)) return undefined;
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0) return undefined;
 
 		const configured = resolveContextPromotionConfiguredTarget(currentModel, availableModels);
 		// Judge the window this session would actually run the target with.
 		const candidate = configured && this.#host.modelRegistry.fitContextWindow(configured, this.#host.settings);
-		if (!candidate) return undefined;
+		if (!candidate || ownsSessionContext(candidate)) return undefined;
 		if (modelsAreEqual(candidate, currentModel)) return undefined;
 		if (candidate.contextWindow == null || candidate.contextWindow <= contextWindow) return undefined;
 		// A larger window only helps when the target reads this same context. One
@@ -4674,6 +4744,7 @@ export class SessionMaintenance {
 		availableModels: Model[],
 		filter?: (model: Model) => boolean,
 	): Model[] {
+		if (ownsSessionContext(preferredModel ?? undefined)) return [];
 		// Shared catalog rows carry the registry's extended-window opt-ins; judge
 		// and compact with the window this session's settings select.
 		const registry = this.#host.modelRegistry;
@@ -4688,7 +4759,7 @@ export class SessionMaintenance {
 			offline && (!activeProvider || model.provider !== activeProvider);
 
 		const addCandidate = (model: Model | undefined): void => {
-			if (!model || offlineBlocked(model)) return;
+			if (!model || offlineBlocked(model) || ownsSessionContext(model)) return;
 			const key = `${model.provider}/${model.id}`;
 			if (seen.has(key)) return;
 			seen.add(key);
@@ -4713,7 +4784,7 @@ export class SessionMaintenance {
 		for (const model of sortedByContext) {
 			// Offline skips other providers' models without consuming the single
 			// largest-context slot; a caller-filter rejection still consumes it.
-			if (offlineBlocked(model)) continue;
+			if (offlineBlocked(model) || ownsSessionContext(model)) continue;
 			if (!seen.has(`${model.provider}/${model.id}`)) {
 				addCandidate(model);
 				break;
@@ -5576,6 +5647,7 @@ export class SessionMaintenance {
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
 	overrunsNativeCompaction(reader: Model): boolean {
+		if (ownsSessionContext(reader) || ownsSessionContext(this.#model)) return false;
 		const entry = this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranch(), this.#model);
 		return !!entry && !canReplayRemoteCompaction(entry.preserveData, reader) && !this.contextFitsModel(reader);
 	}
@@ -5605,6 +5677,7 @@ export class SessionMaintenance {
 	 * so a switch never lands on re-expanded history its window cannot hold.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean {
+		if (ownsSessionContext(model)) return true;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const fitBudget = Math.max(
@@ -6106,7 +6179,7 @@ export class SessionMaintenance {
 	 */
 	async renderArchiveForModel(activeMessages?: AgentMessage[]): Promise<void> {
 		const model = this.#model;
-		if (!model) return;
+		if (!model || ownsSessionContext(model)) return;
 		const reader = archiveReader(model);
 		const scanKey = this.#summaryScanKey(model, reader);
 		const lists = activeMessages
@@ -6158,6 +6231,7 @@ export class SessionMaintenance {
 	 * {@link renderArchiveForModel}), or `messages` itself when none changes.
 	 */
 	async messagesForModel(messages: AgentMessage[], model: Model): Promise<AgentMessage[]> {
+		if (ownsSessionContext(model)) return messages;
 		const replacements = await this.#summaryReplacements(model, messages);
 		return replacements.size === 0 ? messages : messages.map(message => replacements.get(message) ?? message);
 	}
@@ -6637,6 +6711,7 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		if (ownsSessionContext(this.#model)) return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -8322,6 +8397,7 @@ export class SessionMaintenance {
 	/** Whether automatic maintenance has an enabled method to run. */
 	get autoCompactionEnabled(): boolean {
 		return (
+			!ownsSessionContext(this.#model) &&
 			cfgCompactionEnabled.get(this.#host.settings) &&
 			resolveCompactionMethodOrder(cfgCompactionMethodOrder.get(this.#host.settings)).length > 0
 		);

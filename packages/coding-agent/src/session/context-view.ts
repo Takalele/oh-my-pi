@@ -1,6 +1,7 @@
 import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AnthropicServerToolContent, AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	CONTEXT_CATEGORIES,
 	type ContextCategoryId,
@@ -438,6 +439,9 @@ export function buildSessionContextView(
 	};
 
 	const notices = appendSystemPromptEntries(session, state);
+	if (ownsSessionContext(session.model)) {
+		notices.push("The provider reports total usage only. Categories estimate the local transcript, not live context.");
+	}
 	appendToolDefinitionEntries(session, state);
 	appendMessageEntries(session, state);
 	finalizeToolOutputGroups(state);

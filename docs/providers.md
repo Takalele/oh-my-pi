@@ -16,11 +16,19 @@ The `antigravity` provider drives Google's **official** Antigravity agent throug
 
 omp never reads, proxies, or pools the Google tokens the binary stores, and offers no quota probing — usage comes only from what the agent reports during a turn. `OMP_ANTIGRAVITY_ACP_PATH` points omp at a user-managed `agy_acp_server` binary instead of the managed download.
 
+### Context and compaction
+
+Antigravity owns the live context. OMP uses the agent's reported tokens in use and window size, not the total tokens billed for a turn. Local automatic compaction, including Auto-shake, does not run on this transport. `/compact` asks the connected agent to compact its own session only when it advertises that command. If the agent does not offer it, OMP leaves the transcript alone.
+
+### Native tool permissions
+
+Antigravity executes its own tools. When it asks over ACP, OMP checks the live session's approval policy and returns a one-time decision, not a persistent grant. The agent stays in its default permission mode so changing OMP settings does not require restarting the chat. A request that needs confirmation cannot proceed without an interactive answer. These controls apply only to operations the runtime submits for approval, not to actions it performs without asking.
+
 ### OMP tools and skills
 
 With an ACP runtime that advertises HTTP MCP, the interactive chat can discover and call OMP's active MCP tools and read model-visible skills. Try “Use the OMP skills list, then read the skill named …” or “List the OMP MCP tools for …”. No second server configuration is needed. OMP keeps the upstream connections and credentials. Tool results and skill text that you share become visible to the agent.
 
-OMP registers a session-local `omp` server through ACP `session/new`, not through a prompt. It offers `mcp_list` and `mcp_call` for MCP tools, and `skills_list` and `skills_read` for skill instructions and bundled text references. This does not install skills in the standalone Antigravity CLI, execute skill scripts, or provide OMP-only commands to the agent. Native permission requests for these tools require one-time confirmation. An older runtime without HTTP MCP support can still chat without the bridge.
+OMP registers a session-local `omp` server through ACP `session/new`, not through a prompt. `mcp_list` searches by server or action keyword instead of paging through every tool. `mcp_call` uses the selected tool's normal approval policy. `skills_list` and `skills_read` expose skill instructions and bundled text references, not scripts. Search and skill reads follow `tools.approvalMode` as reads. Use `tools.approval` keys `omp_mcp_list`, `omp_skills_list`, `omp_skills_read` or the concrete `mcp__…` name to override them. This does not install skills in the standalone CLI. Older runtimes without HTTP MCP support can still chat without the bridge.
 
 ### Terms of service
 

@@ -9,6 +9,7 @@
 // receives injected reminders verbatim as part of the operator's message.
 on-api "antigravity-acp" {
 	interactive-only #true
+	owns-session-context #true
 }
 
 provider "antigravity" {

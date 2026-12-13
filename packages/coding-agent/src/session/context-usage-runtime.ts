@@ -1,5 +1,6 @@
 import { type CompactionSettings, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	computeCompactionBoundaries,
 	computeContextBreakdown,
@@ -45,6 +46,7 @@ export function getSessionCompactionBoundaries(
 export function estimateSessionSnapcompactSavings(
 	session: AgentSession,
 ): Promise<ContextSavingsEstimate | undefined> | undefined {
+	if (ownsSessionContext(session.model)) return undefined;
 	const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
 	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
 	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;

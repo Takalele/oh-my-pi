@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isInteractiveOnly } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { isInteractiveOnly, ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { getBundledModel, getBundledModels, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
@@ -18,6 +18,12 @@ test("interactive-only follows the ACP transport, not the provider or model id",
 	expect(isInteractiveOnly({ ...model, api: "google-generative-ai" })).toBe(false);
 	expect(isInteractiveOnly({ provider: "custom", id: "discovered", api: "antigravity-acp" })).toBe(true);
 	expect(isInteractiveOnly(fixture("cursor", m => m.api === "cursor-agent"))).toBe(false);
+});
+
+test("only the agent transport owns the conversation even for the same Gemini model", () => {
+	const model = { provider: "custom", id: "gemini-4-hydrogen" };
+	expect(ownsSessionContext({ ...model, api: "antigravity-acp" })).toBe(true);
+	expect(ownsSessionContext({ ...model, api: "google-generative-ai" })).toBe(false);
 });
 
 test("transports that cannot encode output limits are omitted", () => {

@@ -3,6 +3,7 @@ import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { sonnet } from "./helpers/agent-session-8";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -68,6 +69,18 @@ describe("executeCompaction UI lifecycle", () => {
 		const { ctx, run, working } = buildCtx(async () => ({ details: { method } }));
 		expect(await run()).toBe("ok");
 		expect(working()).toBeUndefined();
+		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
+	});
+
+	it("compacts provider context without requiring local messages or replaying the transcript", async () => {
+		const compact = vi.fn(async () => ({ summary: "", firstKeptEntryId: "", tokensBefore: 95 }));
+		const { ctx } = buildCtx(compact);
+		Object.assign(ctx.session, { model: { ...sonnet(), provider: "antigravity", api: "antigravity-acp" } });
+		const controller = new CommandController(ctx as unknown as InteractiveModeContext);
+		expect(await controller.handleCompactCommand()).toBe("ok");
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(ctx.statusLine.refresh).toHaveBeenCalled();
 		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
 		expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
 	});

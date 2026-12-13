@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { antigravityAcpProviderSessionStateKey } from "@oh-my-pi/pi-ai/providers/antigravity-acp";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,7 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { disposeStatusLines, statusLine } from "./helpers/session-status-line";
+import { disposeStatusLines, flushStatus, statusLine } from "./helpers/session-status-line";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -170,6 +171,55 @@ describe("Context usage consolidation", () => {
 			anchored: true,
 			usedTokens: 150 + agent.tokenizer.countMessage(customMsg),
 		});
+	});
+
+	it("reads live provider occupancy independently of billed usage and the replay transcript", async () => {
+		const { session, sessionManager, agent, append } = createSession();
+		const billed = assistant(90_000, 2000);
+		billed.usage.cost = { ...zeroCost, input: 2, total: 2 };
+		append(user("query", 1000), billed, user("tail", 3000));
+		agent.setModel({ ...mockModel, api: "antigravity-acp" });
+		const line = statusLine(session);
+		expect(session.getContextUsage()).toBeUndefined();
+		expect(session.getContextBreakdown()).toBeUndefined();
+		expect(computeSessionContextBreakdown(session).contextWindow).toBe(0);
+		expect(line.facts().context.percent).toBeNull();
+
+		const context = {
+			usage: { used: 12_345, size: 49_380 },
+			canCompact: true,
+			async compact() {
+				this.usage = { used: 0, size: 32_768 };
+			},
+		};
+		const key = antigravityAcpProviderSessionStateKey(sessionManager.getCwd(), session.sessionId);
+		session.providerSessionState.set(key, { context, close() {} });
+		const expected = { tokens: 12_345, contextWindow: 49_380, percent: 25 };
+		expect(session.getContextUsage({ contextWindow: 100_000 })).toEqual(expected);
+		expect(session.getSessionStats()).toMatchObject({
+			contextUsage: expected,
+			tokens: { input: 90_000, output: 20 },
+			cost: 2,
+		});
+		expect(session.getContextBreakdown({ pendingMessages: [user("pending", 4000)] })).toMatchObject({
+			usedTokens: 12_345,
+			contextWindow: 49_380,
+			anchored: true,
+		});
+		expect(computeSessionContextBreakdown(session)).toMatchObject({ usedTokens: 12_345, freeTokens: 37_035 });
+		line.refresh();
+		expect(line.facts()).toMatchObject({
+			autoCompact: false,
+			context: { tokens: 12_345, window: 49_380, percent: 25 },
+		});
+
+		await session.compact();
+		await flushStatus();
+		expect(line.facts().context).toMatchObject({ tokens: 0, window: 32_768, percent: 0 });
+		expect(session.getSessionStats()).toMatchObject({ tokens: { input: 90_000 }, cost: 2 });
+		expect(computeSessionContextBreakdown(session)).toMatchObject({ usedTokens: 0, contextWindow: 32_768 });
+		agent.setModel(mockModel);
+		expect(session.getContextUsage()?.tokens).toBeGreaterThanOrEqual(90_000);
 	});
 
 	it("ensures /context, status line, model selector, and idle compaction all agree on used tokens", () => {

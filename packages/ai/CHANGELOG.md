@@ -4,10 +4,13 @@
 
 ### Changed
 
+- Antigravity reports live context usage separately from the token counts for each reply.
+- Antigravity can ask the session host to decide native tool permissions even without an MCP server.
 - The `antigravity` provider no longer feeds assistant replies from another provider into the official Antigravity agent when a session is rebuilt — the history replay now omits turns produced outside `antigravity`, keeping the `oauth-personal` path to this provider's own conversation.
 
 ### Fixed
 
+- Antigravity no longer asks twice when a tool search or skill request repeats the same arguments in two formats.
 - Antigravity reuses the active chat without replaying history on every turn, stops cancelled prompts during startup, and no longer silently approves tool requests.
 - Antigravity tool results keep late diffs and output, distinguish failures from successes, and close unfinished calls after errors.
 - GitHub Copilot Gemini models no longer fail every request with `400 invalid request body` when an MCP tool schema declares a `type` array (e.g. `["string", "null"]`); tool schemas are rewritten into Gemini's schema dialect ([#20198](https://github.com/can1357/oh-my-pi/issues/20198))

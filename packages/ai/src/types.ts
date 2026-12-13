@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import type { ToolCallUpdate } from "@oh-my-pi/pi-utils/acp";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
@@ -466,7 +467,15 @@ export function coerceServiceTierByFamily(value: unknown): ServiceTierByFamily |
 	}
 }
 
+/** Live context owned by an agent runtime, independent of per-turn token charges. */
+export interface ProviderContext {
+	readonly usage?: { used: number; size: number };
+	readonly canCompact: boolean;
+	compact(signal?: AbortSignal): Promise<void>;
+}
+
 export interface ProviderSessionState {
+	readonly context?: ProviderContext;
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
@@ -584,6 +593,8 @@ export interface AcpToolHost {
 		signal: AbortSignal,
 	): Promise<{ content: (TextContent | ImageContent)[]; isError?: boolean }>;
 	confirm(title: string, input: unknown, signal: AbortSignal): Promise<boolean>;
+	/** Decide an agent-owned operation without executing it locally. */
+	confirmNative?(request: ToolCallUpdate, signal: AbortSignal): Promise<boolean>;
 }
 
 export interface StreamOptions {

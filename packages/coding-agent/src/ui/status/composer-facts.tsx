@@ -205,7 +205,11 @@ export function composerFacts(props: {
 		const boundaries = state.autoCompact ? state.compaction : undefined;
 		const lines = [
 			percent === null ? "Context usage unknown" : `Context ${Math.round(percent)}% used`,
-			window > 0 ? `${formatNumber(tokens)} of ${formatNumber(window)} tokens` : "No context window",
+			window <= 0
+				? "No context window"
+				: percent === null
+					? `${formatNumber(window)} token window`
+					: `${formatNumber(tokens)} of ${formatNumber(window)} tokens`,
 		];
 		if (compactions) lines.push(`Compacted ${compactions === 1 ? "once" : `${compactions} times`}`);
 		// The compaction mark is a dim span: hosts set it smaller than the window it follows.

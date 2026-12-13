@@ -16,6 +16,7 @@ import {
 	type UsageReport,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
+import { ownsSessionContext } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -2246,10 +2247,10 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
 	): Promise<CompactionOutcome> {
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
-
-		if (messageCount < 2) {
+		if (
+			!ownsSessionContext(this.ctx.session.model) &&
+			this.ctx.sessionManager.getEntries().filter(e => e.type === "message").length < 2
+		) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}
@@ -2401,6 +2402,8 @@ export class CommandController {
 					}
 				: undefined;
 		const session = this.ctx.session;
+		const providerOwned = ownsSessionContext(session.model);
+		if (isAuto && providerOwned) return "ok";
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
 		if (
 			session.isBackgroundCompacting ||
@@ -2457,7 +2460,7 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				const hasDivider = method !== "shake" && method !== "spotlight";
+				const hasDivider = !providerOwned && method !== "shake" && method !== "spotlight";
 				if (hasDivider) {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
