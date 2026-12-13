@@ -80,9 +80,9 @@ describe("ACP session host", () => {
 			const confirm = (await requestHost(session))!.confirmNative!;
 			expect(await confirm(read, signal)).toBe(true);
 			for (const request of [edit, write, remove]) {
-				expect(await confirm(request, signal)).toBe(mode === "write" || mode === "yolo");
+				expect(await confirm(request, signal)).toBe(mode !== "always-ask");
 			}
-			expect(await confirm(execute, signal)).toBe(mode === "yolo");
+			expect(await confirm(execute, signal)).toBe(mode === "default" || mode === "yolo");
 			expect(await confirm(other, signal)).toBe(false);
 		});
 

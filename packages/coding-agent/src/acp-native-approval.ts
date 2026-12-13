@@ -4,7 +4,6 @@ import type { ToolCallUpdate } from "@oh-my-pi/pi-utils/acp";
 import type { AgentSession } from "./session/agent-session";
 import { type ApprovalPolicy, approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "./tools/approval";
 import { approvalTargetKey } from "./tools/approval-targets";
-import { cfgToolsApprovalMode } from "./tools/settings";
 
 // A conflicting alias or second target cannot be authorized by checking only the first.
 function field(...values: unknown[]): string | undefined | false {
@@ -39,12 +38,7 @@ export function nativeApproval(request: ToolCallUpdate, session: AgentSession, c
 	const content = raw.CodeContent ?? raw.content;
 	const replacement = raw.ReplacementContent;
 	if (kind !== "edit" && (content !== undefined || replacement !== undefined || diffs.length)) return "deny";
-	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-	// The schema default grants local tools execution, not another agent's native operations.
-	const mode =
-		approvalMode === "yolo" && !context.autoApprove && !context.settings?.isConfigured(cfgToolsApprovalMode)
-			? "always-ask"
-			: approvalMode;
+	const { approvalMode: mode, userPolicies } = resolveApprovalFromContext(context);
 	const root = session.sessionManager.getCwd();
 	const restrictions = approvalRestrictions(context.settings, root);
 	if (kind === "execute") {

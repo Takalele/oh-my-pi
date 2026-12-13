@@ -12,7 +12,7 @@
 ### Changed
 
 - Antigravity chats show the agent's context usage and skip local auto-compaction. `/compact` uses the agent's command when available.
-- Antigravity checks the current OMP permission settings when it asks to run native tools instead of rejecting every request.
+- Antigravity uses the current OMP approval mode for native tools, including the default `yolo` mode without a command-line flag.
 - Antigravity uses the session's tool approval policy for MCP and skill access instead of asking for every request.
 - Antigravity searches MCP tools by server or action instead of paging through the entire catalog.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
