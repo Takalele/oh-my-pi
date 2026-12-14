@@ -1,6 +1,7 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AcpToolHost } from "@oh-my-pi/pi-ai/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { collectAcpAppContext } from "./acp-app-context";
 import { acpMcpTools } from "./acp-mcp-tools";
 import { nativeApproval } from "./acp-native-approval";
 import { acpSkillTools } from "./acp-skill-tools";
@@ -10,6 +11,7 @@ import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } fro
 interface HostOptions {
 	getSession(): AgentSession;
 	getContext(): AgentToolContext;
+	getContextFiles?(): readonly { path: string; content: string }[];
 	canPromptUser: boolean;
 	sanitizeToolText(text: string): string;
 }
@@ -23,6 +25,7 @@ function dialogText(text: string, limit: number): string {
 export function createAcpToolHost({
 	getSession,
 	getContext,
+	getContextFiles,
 	canPromptUser,
 	sanitizeToolText,
 }: HostOptions): AcpToolHost {
@@ -40,6 +43,7 @@ export function createAcpToolHost({
 		return confirmed === true && !signal.aborted && !getSession().isDisposed;
 	}
 	return {
+		appContext: () => collectAcpAppContext(getSession(), getContextFiles, sanitizeToolText),
 		list: () => (getSession().isDisposed ? [] : [...mcp.list(), ...skills.list()]),
 		async call(name, args, signal) {
 			signal.throwIfAborted();

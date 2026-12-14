@@ -9918,6 +9918,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#planReferencePath;
 	}
 
+	/** Unlike the draft path, this reference is safe to share with an executor. */
+	getApprovedPlanReferencePath(): string | undefined {
+		return this.#planReferenceApproved && !this.#planModeState?.enabled ? this.#planReferencePath : undefined;
+	}
+
 	get clientBridge(): ClientBridge | undefined {
 		return this.#clientBridge;
 	}
@@ -10110,12 +10115,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Returns null during plan mode, once already sent, or when no plan exists.
 	 */
 	async #buildPlanReferenceMessage(): Promise<CustomMessage | null> {
-		if (this.#planModeState?.enabled) return null;
 		if (this.#planReferenceSent) return null;
-		// A draft exists before approval; its file path alone is not execution consent.
-		if (!this.#planReferenceApproved) return null;
-
-		const plan = await loadOverallPlanReference(this.#planReferencePath, this.#localProtocolOptions());
+		const reference = this.getApprovedPlanReferencePath();
+		if (!reference) return null;
+		const plan = await loadOverallPlanReference(reference, this.#localProtocolOptions());
 		if (!plan) return null;
 
 		const content = prompt.render(planModeReferencePrompt, {

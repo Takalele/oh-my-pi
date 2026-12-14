@@ -91,6 +91,9 @@ export {
 	createCustomMessage,
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
 
+import { isTaskToolDetails } from "../task/task-details";
+import type { CoordinationDetails } from "../tools/details/wait";
+import type { AsyncResultDetails } from "./async-job-delivery";
 import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
@@ -1212,6 +1215,29 @@ registerMessageCacheInvalidator(message => {
 	convertGeneration++;
 });
 
+/** A marker covers the entire projected message, so mixed command/task batches cannot opt in. */
+function hasTaskDelivery(jobs: AsyncResultDetails["jobs"] | CoordinationDetails["jobs"]): boolean {
+	if (!Array.isArray(jobs)) return false;
+	let completed = false;
+	for (const job of jobs) {
+		if (job?.type !== "task") return false;
+		if (job.status === "completed") completed = true;
+	}
+	return completed;
+}
+
+function isSubagentToolResult(toolName: string, details: unknown): boolean {
+	if (toolName === "task") {
+		return (
+			isTaskToolDetails(details) &&
+			details.results.some(result => typeof result?.output === "string" && result.output.trim().length > 0)
+		);
+	}
+	if (toolName !== "wait") return false;
+	const wait = details as CoordinationDetails | undefined;
+	return wait?.op === "wait" && hasTaskDelivery(wait.jobs);
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1320,10 +1346,23 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				});
 				return converted ? [converted] : [];
 			}
-			const split = convertImageBearingCustomMessage(m);
-			if (split) return split;
-			const converted = convertMessageToLlm(m);
-			return converted ? [converted] : [];
+			let projected = convertImageBearingCustomMessage(m);
+			if (!projected) {
+				const converted = convertMessageToLlm(m);
+				if (!converted) return [];
+				projected = [converted];
+			}
+			const advisor = m.customType === "advisor";
+			const subagent =
+				m.customType === "async-result" && hasTaskDelivery((m.details as AsyncResultDetails | undefined)?.jobs);
+			if (m.attribution === "agent" && (advisor || subagent)) {
+				for (const message of projected) {
+					if (message.role !== "developer") continue;
+					if (advisor) message.advisorReview = true;
+					else message.subagentResult = true;
+				}
+			}
+			return projected;
 		}
 		case "hookMessage": {
 			if (!isCustomMessageContent(m.content)) return [];
@@ -1374,6 +1413,13 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			// duplicating them here is how snapcompact frames once
 			// silently fell off the provider request.
 			const converted = convertMessageToLlm(m);
+			if (
+				converted?.role === "toolResult" &&
+				converted.attribution === "agent" &&
+				isSubagentToolResult(converted.toolName, converted.details)
+			) {
+				converted.subagentResult = true;
+			}
 			return converted ? [converted] : [];
 		}
 		default:

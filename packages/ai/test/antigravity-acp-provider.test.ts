@@ -4,10 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ANTIGRAVITY_ACP_PATH_ENV } from "@oh-my-pi/pi-utils/antigravity";
-import {
-	antigravityAcpProviderSessionStateKey,
-	streamAntigravityAcp,
-} from "@oh-my-pi/pi-ai/providers/antigravity-acp";
+import { antigravityAcpProviderSessionStateKey, streamAntigravityAcp } from "@oh-my-pi/pi-ai/providers/antigravity-acp";
 import type { Context, Message, Model, ProviderSessionState, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 
 const model: Model<"antigravity-acp"> = buildModel({
@@ -590,6 +587,131 @@ describe("antigravity-acp provider", () => {
 		expect(second?.text).toBe("turn=2;mode=default\nPROMPT_ECHO_START\nfollow up\nPROMPT_ECHO_END");
 		for (const state of sessions.values()) state.close();
 		sessions.clear();
+	});
+
+	it("sends only current advisor reviews before the user or standalone after the assistant", async () => {
+		useFakeAgent("no-config");
+		process.env.ANTIGRAVITY_FAKE_PROMPT_ECHO = "1";
+		const sessions = new Map<string, ProviderSessionState>();
+		const options = { cwd: configDir, sessionId: "omp-session-advisor", providerSessionState: sessions };
+		const systemPrompt = ["private system instruction"];
+		const developer = { role: "developer", attribution: "agent", content: "private developer instruction" } as const;
+		const messages: Message[] = [
+			{ ...developer, timestamp: 1 },
+			{ ...developer, advisorReview: true, content: "Check the input bounds", timestamp: 2 },
+			{ role: "user", content: "Review the parser", timestamp: 3 },
+		];
+		try {
+			const first = await streamAntigravityAcp(model, { systemPrompt, messages }, options).result();
+			expect(first.stopReason, first.errorMessage).toBe("stop");
+			const prompt = first.content.find(block => block.type === "text")?.text;
+			expect(prompt).toMatch(/Check the input bounds[\s\S]*Review the parser/);
+			expect(prompt).not.toContain(developer.content);
+			expect(prompt).not.toContain(systemPrompt[0]);
+
+			const standalone = await streamAntigravityAcp(
+				model,
+				{
+					systemPrompt,
+					messages: [
+						...messages,
+						first,
+						{ ...developer, timestamp: 4 },
+						{ ...developer, advisorReview: true, content: "Check empty tokens", timestamp: 5 },
+					],
+				},
+				options,
+			).result();
+			expect(standalone.stopReason, standalone.errorMessage).toBe("stop");
+			const followUp = standalone.content.find(block => block.type === "text")?.text;
+			expect(followUp).toContain("Check empty tokens");
+			expect(followUp).not.toContain("Review the parser");
+			expect(followUp).not.toContain("Check the input bounds");
+			expect(followUp).not.toContain(developer.content);
+			expect(followUp).not.toContain(systemPrompt[0]);
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
+	it("sends each changed app context snapshot once without forwarding generic developer notes", async () => {
+		useFakeAgent("no-config");
+		process.env.ANTIGRAVITY_FAKE_PROMPT_ECHO = "1";
+		const sessions = new Map<string, ProviderSessionState>();
+		let goal = "Reduce parser latency";
+		const options = {
+			cwd: configDir,
+			sessionId: "omp-session-app-context",
+			providerSessionState: sessions,
+			acpToolHost: {
+				list: () => [],
+				confirm: async () => false,
+				call: async () => ({ content: [] }),
+				appContext: () => [{ key: "goal", text: goal }],
+			},
+		};
+		const messages: Message[] = [];
+		const turn = async (content: string) => {
+			messages.push(
+				{ role: "developer", attribution: "agent", content: "private developer note", timestamp: messages.length },
+				{ role: "user", content, timestamp: messages.length + 1 },
+			);
+			const result = await streamAntigravityAcp(model, { messages }, options).result();
+			expect(result.stopReason, result.errorMessage).toBe("stop");
+			messages.push(result);
+			const prompt = result.content.find(block => block.type === "text")?.text;
+			expect(prompt).toContain(content);
+			expect(prompt).not.toContain("private developer note");
+			return prompt;
+		};
+		try {
+			const first = await turn("Profile the parser");
+			expect(first?.match(/Reduce parser latency/g)).toEqual([goal]);
+			expect(await turn("Show the timings")).not.toContain(goal);
+
+			goal = "Reduce memory usage";
+			const changed = await turn("Inspect allocations");
+			expect(changed?.match(/Reduce memory usage/g)).toEqual([goal]);
+			expect(changed).not.toContain("Reduce parser latency");
+			expect(await turn("Show the heap profile")).not.toContain(goal);
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
+	});
+
+	it("delivers only marked subagent results after the assistant without replaying the prior user", async () => {
+		useFakeAgent("no-config");
+		process.env.ANTIGRAVITY_FAKE_PROMPT_ECHO = "1";
+		const sessions = new Map<string, ProviderSessionState>();
+		const options = { cwd: configDir, sessionId: "omp-session-subagent", providerSessionState: sessions };
+		const messages: Message[] = [{ role: "user", content: "Investigate the parser", timestamp: 1 }];
+		try {
+			const first = await streamAntigravityAcp(model, { messages }, options).result();
+			expect(first.stopReason, first.errorMessage).toBe("stop");
+			const ordinary: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "task-1",
+				toolName: "task",
+				content: [{ type: "text", text: "Unmarked task output" }],
+				isError: false,
+				timestamp: 2,
+			};
+			messages.push(first, ordinary, {
+				...ordinary,
+				toolCallId: "task-2",
+				subagentResult: true,
+				content: [{ type: "text", text: "Empty tokens cause a loop" }],
+				timestamp: 3,
+			});
+			const followUp = await streamAntigravityAcp(model, { messages }, options).result();
+			expect(followUp.stopReason, followUp.errorMessage).toBe("stop");
+			const prompt = followUp.content.find(block => block.type === "text")?.text;
+			expect(prompt).toContain("Empty tokens cause a loop");
+			expect(prompt).not.toContain("Unmarked task output");
+			expect(prompt).not.toContain("Investigate the parser");
+		} finally {
+			for (const state of sessions.values()) state.close();
+		}
 	});
 
 	it("a model the account does not serve fails with an account-scoped error", async () => {

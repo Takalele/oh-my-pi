@@ -11,6 +11,7 @@
 
 ### Changed
 
+- Antigravity receives selected session context when it changes, plus current review notes and subagent results.
 - Antigravity chats show the agent's context usage and skip local auto-compaction. `/compact` uses the agent's command when available.
 - Antigravity uses the current OMP approval mode for native tools, including the default `yolo` mode without a command-line flag.
 - Antigravity uses the session's tool approval policy for MCP and skill access instead of asking for every request.

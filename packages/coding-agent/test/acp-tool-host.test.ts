@@ -2,11 +2,14 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AcpToolHost } from "@oh-my-pi/pi-ai/types";
+import { collectAcpAppContext } from "../src/acp-app-context";
 import { createAcpToolHost } from "../src/acp-tool-host";
 import { createNoOpUIContext } from "../src/extensibility/extensions/noop-ui-context";
 import { Settings } from "../src/config/settings";
 import type { AgentSession } from "../src/session/agent-session";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../src/session/context-notes";
 import { initTheme } from "../src/ui/theme/service";
+import { writeLocalUrl } from "./helpers/agent-session-8";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 async function requestHost(session: AgentSession): Promise<AcpToolHost | undefined> {
@@ -56,6 +59,75 @@ describe("ACP session host", () => {
 		await session.dispose();
 		expect(host.list()).toEqual([]);
 		expect((await host.call("skills_list", {}, signal)).isError).toBe(true);
+	});
+
+	it("shares only loaded visible project files, not unrelated prompt text or global rules", async () => {
+		const file = { path: kit.dir.join("AGENTS.md"), content: "Keep source portable." };
+		const contextFiles = [file, { path: "../private.md", content: "Outside project" }];
+		const session = await kit.start({ contextFiles, appendSystemPrompt: "Private harness instructions" });
+		const host = (await requestHost(session))!;
+		expect(await host.appContext!()).toEqual([{ key: `rules:${file.path}`, text: file.content }]);
+		await session.dispose();
+		expect(await host.appContext!()).toEqual([]);
+		const hidden = await kit.start({ contextFiles, systemPrompt: "Replacement harness" });
+		expect(await (await requestHost(hidden))!.appContext!()).toEqual([]);
+	});
+
+	it("sanitizes rule identifiers and bodies and omits disabled notes and unmounted tasks", async () => {
+		const contextFiles = [{ path: "sensitive.md", content: "Keep sensitive private" }];
+		const settings = Settings.isolated({ "compaction.experimentalContextManagement": false, "todo.enabled": true });
+		const session = await kit.start({ contextFiles, settings, toolNames: ["read"] });
+		session.sessionManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "private notebook" });
+		session.setTodoPhases([{ name: "Private", tasks: [{ status: "pending", content: "Hidden task" }] }]);
+		const snapshot = await collectAcpAppContext(
+			session,
+			() => contextFiles,
+			text => text.replaceAll("sensitive", "[masked]"),
+		);
+		expect(snapshot).toEqual([{ key: "rules:[masked].md", text: "Keep [masked] private" }]);
+	});
+
+	it("never treats a draft path as approval or retains approval across re-entry", async () => {
+		const session = await kit.start();
+		const host = (await requestHost(session))!;
+		const planFilePath = session.getPlanReferencePath();
+		writeLocalUrl(session.sessionManager, planFilePath, "# Reviewed steps");
+		expect(await host.appContext!()).toEqual([]);
+		session.setPlanReferencePath(planFilePath);
+		session.markPlanReferenceSent();
+		expect(await host.appContext!()).toEqual([{ key: "plan", text: "# Reviewed steps" }]);
+		session.setPlanModeState({ enabled: true, planFilePath });
+		expect(await host.appContext!()).toEqual([]);
+		session.setPlanModeState(undefined);
+		expect(await host.appContext!()).toEqual([]);
+	});
+
+	it("projects live objective, current notebook and visible todo progress without harness reminders", async () => {
+		const settings = Settings.isolated({ "compaction.experimentalContextManagement": true, "todo.enabled": true });
+		const session = await kit.start({ settings, toolNames: ["todo", "context_notes"] });
+		const host = (await requestHost(session))!;
+		const goal = {
+			id: "goal-id",
+			objective: "Finish release",
+			status: "active" as const,
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		session.setGoalModeState({ enabled: true, mode: "active", goal });
+		session.sessionManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "old" });
+		session.sessionManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "release branch" });
+		session.setTodoPhases([{ name: "Ship", tasks: [{ status: "in_progress", content: "Tag", details: "hidden" }] }]);
+		expect(await host.appContext!()).toEqual([
+			{ key: "goal", text: goal.objective },
+			{ key: "notes", text: "release branch" },
+			{ key: "todo", text: "Ship\n[in_progress] Tag" },
+		]);
+		session.setGoalModeState({ enabled: true, mode: "active", goal: { ...goal, status: "paused" } });
+		session.sessionManager.appendResetBoundary();
+		session.setTodoPhases([{ name: "Ship", tasks: [{ status: "completed", content: "Tag" }] }]);
+		expect(await host.appContext!()).toEqual([{ key: "todo", text: "Ship\n[completed] Tag" }]);
 	});
 
 	describe("native permissions", () => {

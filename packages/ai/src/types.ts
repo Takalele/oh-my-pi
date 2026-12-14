@@ -585,7 +585,10 @@ export type OpenAIResponseInclude =
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 /** Local, live session capabilities. Never serialized as model input or sent through the auth gateway. */
+export type AcpAppContext = readonly { key: string; text: string }[];
+
 export interface AcpToolHost {
+	appContext?(): AcpAppContext | Promise<AcpAppContext>;
 	list(): readonly { name: string; description: string; inputSchema: object }[];
 	call(
 		name: string,
@@ -1589,6 +1592,9 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | UserContentBlock[];
+	/** Non-binding review supplied by the session advisor, not a system instruction. */
+	advisorReview?: true;
+	subagentResult?: true;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1805,6 +1811,7 @@ export interface AssistantMessage {
 
 export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
+	subagentResult?: true;
 	toolCallId: string;
 	toolName: string;
 	content: UserContentBlock[];

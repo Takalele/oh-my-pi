@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Antigravity receives current advisor notes as optional review context without replaying the previous request on advisor-only turns.
 - Antigravity reports live context usage separately from the token counts for each reply.
 - Antigravity can ask the session host to decide native tool permissions even without an MCP server.
 - The `antigravity` provider no longer feeds assistant replies from another provider into the official Antigravity agent when a session is rebuilt — the history replay now omits turns produced outside `antigravity`, keeping the `oauth-personal` path to this provider's own conversation.

@@ -111,6 +111,71 @@ describe("assistant refusal replay policy", () => {
 	});
 });
 
+describe("convertToLlm subagent provenance", () => {
+	const task = { type: "task", status: "completed", jobId: "Anna" };
+	const shell = { type: "bash", status: "completed", jobId: "build" };
+	const tool = (toolName: string, details: unknown): AgentMessage => ({
+		role: "toolResult",
+		toolName,
+		toolCallId: "call",
+		content: [{ type: "text", text: "<task-result>report</task-result>" }],
+		isError: false,
+		details,
+		timestamp: 1,
+	});
+
+	it("marks task output and settled task waits without tagging the transcript", () => {
+		const results = [{ id: "Anna", output: "report" }];
+		const direct = tool("task", { results });
+		const wait = tool("wait", { op: "wait", jobs: [task, { type: "task", status: "running" }] });
+		const projected = convertToLlm([direct, wait]);
+		expect(projected).toHaveLength(2);
+		for (const message of projected) expect(message).toMatchObject({ role: "toolResult", subagentResult: true });
+		for (const message of [direct, wait]) expect(message).not.toHaveProperty("subagentResult");
+
+		const others = convertToLlm([
+			tool("bash", { results }),
+			tool("task", { results: [], async: { state: "running", type: "task" } }),
+			tool("wait", { op: "wait", jobs: [{ ...task, status: "running" }] }),
+			tool("wait", { op: "wait", jobs: [task, shell] }),
+			tool("cancel", { op: "cancel", jobs: [task] }),
+		]);
+		for (const message of others) expect(message).not.toHaveProperty("subagentResult");
+	});
+
+	it("marks only agent-delivered task text, never attached images or mixed async output", () => {
+		const delivery = {
+			role: "custom",
+			customType: "async-result",
+			attribution: "agent",
+			display: true,
+			timestamp: 1,
+			content: "report",
+			details: { jobs: [task] },
+		} as const;
+		const [plain, text, image] = convertToLlm([
+			delivery,
+			{ ...delivery, content: [{ type: "text", text: "report" }, IMAGE] },
+		]);
+		for (const message of [plain, text]) {
+			expect(message).toMatchObject({ role: "developer", subagentResult: true });
+			expect(message).not.toHaveProperty("advisorReview");
+		}
+		expect(image?.role).toBe("user");
+		expect(image).not.toHaveProperty("subagentResult");
+		expect(delivery).not.toHaveProperty("subagentResult");
+		const others = convertToLlm([
+			{ ...delivery, attribution: "user" },
+			{ ...delivery, role: "hookMessage" },
+			{ ...delivery, details: { jobs: [shell] } },
+			{ ...delivery, details: { jobs: [task, shell] } },
+			{ ...delivery, customType: "advisor" },
+			custom("async-result", "<task-result>report</task-result>", "agent"),
+		]);
+		for (const message of others) expect(message).not.toHaveProperty("subagentResult");
+	});
+});
+
 describe("convertToLlm custom message mapping", () => {
 	it.each([
 		{ customType: "async-result", attribution: "agent", role: "developer", initiator: "agent" },
@@ -126,6 +191,30 @@ describe("convertToLlm custom message mapping", () => {
 		expect(textOf(converted[0])).toContain("custom body");
 	});
 
+	it("marks agent advisor text by provenance, not advisory markup", () => {
+		const review = custom("advisor", "Check the boundary", "agent");
+		const [projected] = convertToLlm([review]);
+		expect(projected).toMatchObject({ role: "developer", attribution: "agent", advisorReview: true, timestamp: 1 });
+		expect(textOf(projected)).toBe("Check the boundary");
+		expect(review).not.toHaveProperty("advisorReview");
+
+		const content = "<advisory>Check the boundary</advisory>";
+		const others = convertToLlm([
+			custom("advisor", content, "user"),
+			custom("advisor", content),
+			custom("async-result", content, "agent"),
+			{ role: "hookMessage", customType: "advisor", content, attribution: "agent", display: true, timestamp: 1 },
+		]);
+		expect(others).toHaveLength(4);
+		for (const message of others) expect(message).not.toHaveProperty("advisorReview");
+	});
+
+	it("omits excluded advisor reviews", () => {
+		const review = custom("advisor", "Private review", "agent");
+		if (review.role !== "custom") throw new Error("Expected a custom message");
+		expect(convertToLlm([{ ...review, excludeFromContext: true }])).toEqual([]);
+	});
+
 	it("keeps user-invoked skill prompt images in the user message", () => {
 		const content = [{ type: "text", text: "Skill body" } as const, png("c2tpbGw=")];
 		const converted = convertToLlm([custom(SKILL_PROMPT_MESSAGE_TYPE, content, "user")]);
@@ -139,6 +228,8 @@ describe("convertToLlm custom message mapping", () => {
 		expect(converted.map(message => message.role)).toEqual(["developer", "user"]);
 		expect(converted.map(attributionOf)).toEqual(["agent", "agent"]);
 		expect(blocks(converted[0])).toEqual([{ type: "text", text: "Advisor body" }]);
+		expect(converted[0]).toHaveProperty("advisorReview", true);
+		expect(converted[1]).not.toHaveProperty("advisorReview");
 		expect(imagesOf(converted[1])).toEqual([image]);
 	});
 

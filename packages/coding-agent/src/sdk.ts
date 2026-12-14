@@ -5635,6 +5635,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: createAcpToolHost({
 						getSession: () => session,
 						getContext: () => toolContextStore.getContext(),
+						getContextFiles: () => contextFiles,
 						canPromptUser: toolSession.canPromptUser === true,
 						sanitizeToolText,
 					}),

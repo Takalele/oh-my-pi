@@ -86,6 +86,7 @@ interface AntigravityAcpSession {
 	connection: AntigravityAcpConnection;
 	closed: boolean;
 	sessionId: string;
+	delivered: Map<string, string>;
 	host?: AcpToolHost;
 	bridge?: AcpMcpBridge;
 	toolTurn?: AbortController;
@@ -156,6 +157,7 @@ function createProviderSession(
 		toolNames: "",
 		modeIds: [],
 		sessionId: "",
+		delivered: new Map(),
 		configOptions: [],
 		compactAdvertised: false,
 		context: {
@@ -311,6 +313,7 @@ async function compactSession(session: AntigravityAcpSession, signal?: AbortSign
 		const before = session.contextUsage;
 		const response = await operation.prompt([{ type: "text", text: "/compact" }]);
 		if (response.stopReason !== "end_turn") throw new Error(`Antigravity /compact stopped: ${response.stopReason}`);
+		session.delivered.clear();
 		// Invalidate only the pre-command reading, not a fresh (even identical) snapshot.
 		if (session.contextUsage === before) session.contextUsage = undefined;
 	} catch (error) {
@@ -359,12 +362,28 @@ async function runAntigravityAcpTurn(
 			throw new AIError.ConfigurationError("Antigravity permission mode changed before dispatch.");
 		}
 		const prompt = buildPromptBlocks(context, cold);
+		const delivered = new Map<string, string>();
+		const updates: ContentBlock[] = [];
+		const snapshot = await options.acpToolHost?.appContext?.();
+		abort?.throwIfAborted();
+		for (const { key, text } of snapshot ?? []) {
+			const digest = Bun.SHA256.hash(text, "hex");
+			delivered.set(key, digest);
+			if (live.delivered.get(key) !== digest)
+				updates.push({ type: "text", text: JSON.stringify({ appContext: key, text }) });
+		}
+		for (const key of live.delivered.keys()) {
+			if (!delivered.has(key))
+				updates.push({ type: "text", text: JSON.stringify({ appContext: key, removed: true }) });
+		}
+		if (updates.length) prompt.unshift(...updates);
 		turn = createTurn(state, live, options);
 		live.activeTurn = turn;
 		if (live.host) live.toolTurn = new AbortController();
 		const response = await operation.prompt(prompt);
 		applyUsage(state.output, response.usage);
 		const cancelled = abort?.aborted || response.stopReason === "cancelled";
+		if (!cancelled && response.stopReason === "end_turn") live.delivered = delivered;
 		finishStream(state, turn, cancelled ? "aborted" : mapStopReason(response.stopReason));
 	} catch (error) {
 		live.close();
@@ -1029,11 +1048,37 @@ function pickThinkingLevel(
 function buildPromptBlocks(context: Context, cold: boolean): ContentBlock[] {
 	const messages = context.messages;
 	const lastUser = findLastUserIndex(messages);
-	if (lastUser < 0) {
+	const start = messages.findLastIndex(message => message.role === "assistant") + 1;
+	const reviews: ContentBlock[] = [];
+	for (let i = start; i < messages.length; i++) {
+		const note = messages[i];
+		if ((note.role === "toolResult" || note.role === "developer") && note.subagentResult) {
+			const text =
+				typeof note.content === "string"
+					? note.content
+					: note.content
+							.filter(p => p.type === "text")
+							.map(p => p.text)
+							.join("\n");
+			if (text.trim()) reviews.push({ type: "text", text: JSON.stringify({ subagentResult: text }) });
+			continue;
+		}
+		if (note.role !== "developer" || !note.advisorReview || note.attribution !== "agent") continue;
+		if (typeof note.content === "string") {
+			if (note.content.trim()) reviews.push({ type: "text", text: note.content });
+		} else {
+			for (const part of note.content) {
+				if (part.type === "text" && part.text.trim()) reviews.push({ type: "text", text: part.text });
+			}
+		}
+	}
+	const reviewOnly = reviews.length > 0 && lastUser < start;
+	if (lastUser < 0 && !reviewOnly) {
 		throw new AIError.ConfigurationError("Antigravity turn requires a user message.");
 	}
 	const blocks: ContentBlock[] = [];
-	if (cold && hasPriorTurns(messages, lastUser)) {
+	const historyEnd = reviewOnly ? start : lastUser;
+	if (cold && hasPriorTurns(messages, historyEnd)) {
 		// Replay the user's own words, but omit assistant turns produced by
 		// another provider: on `oauth-personal` the agent may see this
 		// session's conversation, not a foreign provider's model output.
@@ -1041,7 +1086,7 @@ function buildPromptBlocks(context: Context, cold: boolean): ContentBlock[] {
 		// `antigravity` still replays its prior turn.)
 		let budget = REPLAY_CHAR_BUDGET - REPLAY_NOTE.length;
 		const prior: ContentBlock[] = [];
-		for (let i = lastUser - 1; i >= 0 && budget > 0; i--) {
+		for (let i = historyEnd - 1; i >= 0 && budget > 0; i--) {
 			const message = messages[i];
 			if (message.role === "assistant" && message.provider !== ANTIGRAVITY_ACP_PROVIDER_ID) continue;
 			const rendered = renderHistoryMessage(message);
@@ -1053,6 +1098,8 @@ function buildPromptBlocks(context: Context, cold: boolean): ContentBlock[] {
 		blocks.push({ type: "text", text: REPLAY_NOTE });
 		blocks.push(...prior);
 	}
+	blocks.push(...reviews);
+	if (reviewOnly) return blocks;
 	const current = messages[lastUser];
 	if (typeof current.content === "string") {
 		blocks.push({ type: "text", text: current.content });
