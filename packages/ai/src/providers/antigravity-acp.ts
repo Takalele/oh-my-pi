@@ -463,7 +463,7 @@ interface TrackedToolBlock {
 }
 
 /** ACP `kind` → omp built-in tool name, so the TUI picks the native renderer. */
-function mapToolName(kind: string | null | undefined, title: string | null | undefined): string {
+function mapToolName({ kind, title, rawInput }: ToolFrame): string {
 	switch (kind) {
 		case "edit":
 		case "delete":
@@ -476,7 +476,7 @@ function mapToolName(kind: string | null | undefined, title: string | null | und
 		case "execute":
 			return "bash";
 		case "fetch":
-			return "web_search";
+			return fetchUrl(rawInput) ? "read" : "web_search";
 		case "think":
 		case "switch_mode":
 			return "think";
@@ -500,6 +500,14 @@ function normalizeActivityTitle(title: string): string {
 
 /** ACP tool frame: the `tool_call` payload satisfies this superset shape. */
 type ToolFrame = ToolCallUpdate & { sessionUpdate: "tool_call" | "tool_call_update" };
+
+// Approval frames use Url; execution frames use url. This projects the
+// already executed call for display only, never for permission decisions.
+function fetchUrl(rawInput: unknown): string | undefined {
+	const raw = asRecord(rawInput);
+	const url = strOf(raw?.url ?? raw?.Url ?? raw?.URL);
+	return url && /^https?:\/\//i.test(url) ? url : undefined;
+}
 
 function handleToolUpdate(turn: AntigravityAcpTurn, state: AntigravityAcpStreamState, update: ToolFrame): void {
 	let tracked = turn.blocks.get(update.toolCallId);
@@ -526,7 +534,7 @@ function handleToolUpdate(turn: AntigravityAcpTurn, state: AntigravityAcpStreamS
 		endText(state);
 		endThinking(state);
 		const frame = echoed ? mergeFrames(echoed, update) : update;
-		const toolName = mapToolName(frame.kind, frame.title);
+		const toolName = mapToolName(frame);
 		const block: TrackedToolBlock["block"] = {
 			type: "toolCall",
 			id: update.toolCallId,
@@ -559,7 +567,10 @@ function handleToolUpdate(turn: AntigravityAcpTurn, state: AntigravityAcpStreamS
 	const status = update.status;
 	if (status === "completed" || status === "failed") {
 		endToolBlock(state, tracked);
-		const text = tracked.outputText ?? contentText(tracked.frame) ?? (update.title?.trim() || status);
+		const text =
+			tracked.frame.kind === "fetch" && tracked.block.name === "read"
+				? fetchResultText(tracked, status)
+				: (tracked.outputText ?? contentText(tracked.frame) ?? (update.title?.trim() || status));
 		void deliverToolResult(turn, tracked, text, status === "failed", tracked.frame.rawOutput);
 	}
 }
@@ -599,6 +610,31 @@ function contentText(frame: ToolFrame): string | undefined {
 		}
 	}
 	return parts.length ? parts.join("\n") : undefined;
+}
+
+function fetchResultText(tracked: TrackedToolBlock, status: "completed" | "failed"): string {
+	const { frame, outputText } = tracked;
+	const input = asRecord(frame.rawInput);
+	const output = asRecord(frame.rawOutput);
+	const url = fetchUrl(input);
+	// The native agent may see a page that ACP only describes with a short
+	// tool label. The URL echoed during approval is not the page body.
+	const text = contentText(frame)?.trim();
+	const parts = [`ACP URL read ${status}: ${url ?? ""}`];
+	for (const key of ["title", "summary", "content_path"]) {
+		const value = strOf(output?.[key]) ?? strOf(input?.[key]);
+		if (value?.trim()) parts.push(`${key}: ${value}`);
+	}
+	if (outputText && outputText !== url) parts.push(`ACP output: ${outputText}`);
+	if (text && text !== url && text !== outputText) parts.push(text);
+	const body = strOf(output?.content);
+	if (body && body !== text && body !== outputText) parts.push(body);
+	if (status === "completed" && !body && (!text || text === url)) {
+		parts.push(
+			"ACP did not expose a separate page body. The agent may have received more than this transcript shows.",
+		);
+	}
+	return parts.join("\n");
 }
 
 function endToolBlock(state: AntigravityAcpStreamState, tracked: TrackedToolBlock): void {
@@ -666,6 +702,10 @@ function resultDetails(tracked: TrackedToolBlock, rawOutput?: unknown): Record<s
 function echoTarget(update: ToolFrame): string | undefined {
 	const raw = asRecord(update.rawInput);
 	const kind = update.kind ?? "";
+	if (kind === "fetch") {
+		const url = fetchUrl(raw);
+		return url && `fetch:${url}`;
+	}
 	if (kind === "execute") {
 		const command = strOf(raw?.CommandLine ?? raw?.command_line ?? raw?.command);
 		return command ? `execute:${command}` : undefined;
@@ -744,6 +784,7 @@ function toolArguments(update: ToolFrame, toolName: string): Record<string, unkn
 			return out;
 		}
 		case "read": {
+			if (update.kind === "fetch") return { path: fetchUrl(raw) };
 			const path = strOf(raw?.file_path ?? raw?.TargetFile ?? raw?.path) ?? location;
 			return path ? { path } : {};
 		}

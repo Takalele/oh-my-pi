@@ -24,6 +24,24 @@ describe("read result routing for URL-shaped paths", () => {
 		expect(lookOf(path, result)).toBe("read");
 	});
 
+	it("keeps the URL and page text when a mirrored fetch supplies no details", () => {
+		const path = "https://example.com/x?q=1";
+		const args = { path };
+		expect(readPresenter.call?.(args, state)?.term).toMatchObject({ look: "read-url", phase: "call", link: path });
+		const view = readPresenter.result?.(
+			{ content: [{ type: "text", text: "Title\n---\n\nBody" }], isError: false },
+			state,
+			args,
+		);
+		expect(view?.head).toMatchObject({ title: "Read", href: path });
+		expect(view?.term).toMatchObject({
+			look: "read-url",
+			phase: "result",
+			link: path,
+			lines: ["Title", "---", "Body"],
+		});
+	});
+
 	it("draws a URL read without URL details as a plain read", () => {
 		expect(
 			lookOf("https://example.com/x", { content: [{ type: "text", text: "body" }], details: {}, isError: false }),

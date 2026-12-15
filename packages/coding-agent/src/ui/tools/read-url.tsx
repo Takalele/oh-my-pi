@@ -179,10 +179,10 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 			} satisfies ReadUrlTerm,
 		};
 	},
-	result(result): ToolView {
+	result(result, _state, args): ToolView {
 		const details = result.details;
-		if (result.isError || !details) {
-			const url = details?.finalUrl ?? details?.url ?? "";
+		const url = details?.finalUrl ?? details?.url ?? args?.path ?? args?.url ?? "";
+		if (result.isError || !url) {
 			const raw = result.content.find(block => block.type === "text")?.text ?? "";
 			const message = (raw || "No response data").replace(/^Error:\s*/, "");
 			return {
@@ -205,20 +205,21 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 				} satisfies ReadUrlTerm,
 			};
 		}
-		const truncation = details.meta?.truncation;
-		const truncated = Boolean(details.truncated || truncation);
-		const body = contentBody(result.content[0]?.text ?? "");
+		const truncation = details?.meta?.truncation;
+		const truncated = Boolean(details?.truncated || truncation);
+		// Mirrored fetches carry plain text, not the read tool's metadata header.
+		const body = details ? contentBody(result.content[0]?.text ?? "") : resultText(result);
 		const lines = body.split("\n").filter(line => line.trim());
 		const shown = lines.slice(0, PREVIEW_LINES);
 		const hidden = lines.length - shown.length;
-		const redirected = details.url !== details.finalUrl;
+		const redirected = Boolean(details && details.url !== url);
 		const stats = [
-			plain(details.contentType || "unknown"),
-			details.method ? plain(details.method) : "",
+			details ? plain(details.contentType || "unknown") : "",
+			details?.method ? plain(details.method) : "",
 			`${lines.length} line${lines.length === 1 ? "" : "s"}`,
 			`${body.trim().length} chars`,
 			hidden > 0 ? `… ${hidden} more ${hidden === 1 ? "line" : "lines"}` : "",
-			...details.notes.map(note => plain(note)),
+			...(details?.notes.map(note => plain(note)) ?? []),
 		].filter(Boolean);
 		const notice: TspText | undefined = truncated
 			? truncation?.artifactId
@@ -226,7 +227,7 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 				: "Output truncated"
 			: undefined;
 		return {
-			head: urlHead(details.finalUrl, redirected ? [`from ${plain(urlDomain(details.url))}`] : []),
+			head: urlHead(url, details && redirected ? [`from ${plain(urlDomain(details.url))}`] : []),
 			...(truncated ? { tone: "warning" as const } : {}),
 			body: [
 				shown.length > 0 ? (
@@ -244,16 +245,16 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 			term: {
 				look: "read-url",
 				phase: "result",
-				...termLabel(details.finalUrl),
+				...termLabel(url),
 				truncated,
 				redirected,
-				finalUrl: details.finalUrl,
-				contentType: details.contentType || "unknown",
-				method: details.method,
+				finalUrl: url,
+				contentType: details ? details.contentType || "unknown" : undefined,
+				method: details?.method,
 				lineCount: lines.length,
 				charCount: body.trim().length,
 				...(truncation?.artifactId ? { artifactId: truncation.artifactId } : {}),
-				notes: details.notes,
+				notes: details?.notes,
 				lines,
 			} satisfies ReadUrlTerm,
 		};

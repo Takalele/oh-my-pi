@@ -135,6 +135,14 @@ describe("ACP session host", () => {
 		const { signal } = new AbortController();
 		const toolCallId = "native";
 		const read = { toolCallId, kind: "read", rawInput: { AbsolutePath: "demo.ts" } } as const;
+		const url = "https://example.com/";
+		const fetchUrl = {
+			toolCallId,
+			kind: "fetch" as const,
+			title: "Run read_url_content?",
+			rawInput: { Url: url },
+			content: [{ type: "content" as const, content: { type: "text" as const, text: url } }],
+		};
 		const edit = {
 			toolCallId,
 			kind: "edit",
@@ -151,11 +159,79 @@ describe("ACP session host", () => {
 			const session = await kit.start({ settings, toolNames });
 			const confirm = (await requestHost(session))!.confirmNative!;
 			expect(await confirm(read, signal)).toBe(true);
+			expect(await confirm(fetchUrl, signal)).toBe(true);
 			for (const request of [edit, write, remove]) {
 				expect(await confirm(request, signal)).toBe(mode !== "always-ask");
 			}
 			expect(await confirm(execute, signal)).toBe(mode === "default" || mode === "yolo");
 			expect(await confirm(other, signal)).toBe(false);
+		});
+
+		it("uses read's public and private URL rules in cached mode", async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask-cached" });
+			const session = await kit.start({ settings, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			expect(await confirm(fetchUrl, signal)).toBe(true);
+			const fetch = { toolCallId, kind: "fetch" as const };
+			expect(await confirm({ ...fetch, rawInput: { Url: "http://example.com/docs" } }, signal)).toBe(true);
+			expect(await confirm({ ...fetch, rawInput: { Url: "http://localhost/" } }, signal)).toBe(false);
+		});
+
+		it("never auto-approves search or infers a URL read from display text", async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const session = await kit.start({ settings, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			expect(await confirm({ ...fetchUrl, rawInput: { Query: url } }, signal)).toBe(false);
+			expect(await confirm({ ...fetchUrl, rawInput: undefined }, signal)).toBe(false);
+			expect(await confirm({ ...read, rawInput: { path: url } }, signal)).toBe(false);
+		});
+
+		it("rejects unsafe or mixed URL fetches and disabled read without prompting", async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const { session, setToolUIContext } = await kit.create({ settings, hasUI: true, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			const ui = createNoOpUIContext(() => false);
+			let asked = false;
+			ui.confirm = async () => (asked = true);
+			setToolUIContext(ui, true);
+			for (const rawInput of [
+				{ Url: "file:///private" },
+				{ Url: "https://" },
+				{ Url: "https://user:pass@example.com/" },
+				{ Url: `${url}\n` },
+				{ Url: `${url};private` },
+				{ Url: [url] },
+				{ Url: url, url: "https://other.example/" },
+				{ Url: url, CommandLine: "pwd" },
+				{ Url: url, method: "POST" },
+			]) {
+				expect(await confirm({ ...fetchUrl, rawInput, content: [] }, signal)).toBe(false);
+			}
+			expect(await confirm({ ...fetchUrl, locations: [{ path: "demo.ts" }] }, signal)).toBe(false);
+			expect(await confirm({ ...fetchUrl, content: [{ type: "terminal", terminalId: "t" }] }, signal)).toBe(false);
+			await session.setActiveToolsByName(["bash"]);
+			expect(await confirm(fetchUrl, signal)).toBe(false);
+			expect(asked).toBe(false);
+			expect(await confirm({ toolCallId, kind: "fetch", rawInput: { Query: "example" } }, signal)).toBe(true);
+			expect(asked).toBe(true);
+		});
+
+		it.each(["deny", "prompt"] as const)("honors read %s for URL fetches in yolo", async policy => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: policy } });
+			const { session, setToolUIContext } = await kit.create({ settings, hasUI: true, toolNames });
+			const confirm = (await requestHost(session))!.confirmNative!;
+			const ui = createNoOpUIContext(() => false);
+			let details = "";
+			ui.confirm = async (_, message) => {
+				details = message;
+				return true;
+			};
+			setToolUIContext(ui, false);
+			expect(await confirm(fetchUrl, signal)).toBe(false);
+			setToolUIContext(ui, true);
+			expect(await confirm(fetchUrl, signal)).toBe(policy === "prompt");
+			if (policy === "prompt") expect(details).toContain(url);
+			else expect(details).toBe("");
 		});
 
 		it("requires enabled tools and rejects conflicting or missing targets even in yolo", async () => {
@@ -258,10 +334,15 @@ describe("ACP session host", () => {
 				sanitizeToolText: text => text,
 			});
 			expect(await host.confirmNative!(read, signal)).toBe(false);
+			expect(await host.confirmNative!(fetchUrl, signal)).toBe(false);
 			expect(details).toBe("");
 			hasUI = true;
 			expect(await host.confirmNative!(read, signal)).toBe(true);
 			expect(details).toContain("Review this action");
+			details = "";
+			expect(await host.confirmNative!(fetchUrl, signal)).toBe(true);
+			expect(details).toContain("Review this action");
+			expect(details).toContain(url);
 		});
 	});
 

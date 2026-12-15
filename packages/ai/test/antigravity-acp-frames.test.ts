@@ -152,3 +152,47 @@ it("keeps the original renderer and earlier output through title updates and spa
 	});
 	expect(results[2]).toMatchObject({ isError: true, content: [{ type: "text", text: "failed" }] });
 });
+
+it("mirrors a native URL read without treating its approval echo or short label as the page", async () => {
+	const url = "https://example.com/";
+	const content = [{ type: "content", content: { type: "text", text: url } }];
+	const { calls, results } = await replay([
+		{ toolCallId: "url", kind: "fetch", status: "pending", rawInput: { Url: url }, content },
+		{
+			toolCallId: "url",
+			kind: "fetch",
+			status: "in_progress",
+			rawInput: { url, title: "", summary: "", content_path: "" },
+			content,
+		},
+		{ toolCallId: "url", status: "completed", rawOutput: "Read example.com URL" },
+		{ toolCallId: "search", kind: "fetch", status: "completed", rawInput: { query: "example" }, rawOutput: "found" },
+	]);
+	expect(calls.map(call => call.name)).toEqual(["read", "web_search"]);
+	expect(calls[0].arguments).toEqual({ path: url });
+	expect(results[0]).toMatchObject({ toolName: "read", toolCallId: "url", isError: false });
+	const block = results[0].content[0];
+	if (block.type !== "text") throw new Error("Missing URL result");
+	expect(block.text.split(url)).toHaveLength(2);
+	expect(block.text).toContain("Read example.com URL");
+	expect(block.text).toContain("page body");
+});
+
+it("keeps URL metadata and page text across a sparse completion and preserves failures", async () => {
+	const url = "https://example.com/";
+	const { results } = await replay([
+		{ toolCallId: "a", kind: "fetch", status: "in_progress", rawInput: { Url: url } },
+		{
+			toolCallId: "a",
+			rawInput: { title: "Example Domain", content_path: "content.md" },
+			content: [{ type: "content", content: { type: "text", text: "Document text" } }],
+		},
+		{ toolCallId: "a", status: "completed", rawOutput: "Read URL content" },
+		{ toolCallId: "b", kind: "fetch", rawInput: { url }, status: "failed", rawOutput: "Connection refused" },
+	]);
+	const text = JSON.stringify(results[0].content);
+	for (const value of ["Example Domain", "content.md", "Document text"]) expect(text).toContain(value);
+	expect(text).not.toContain("did not expose");
+	expect(results[1].isError).toBe(true);
+	expect(JSON.stringify(results[1].content)).toContain("Connection refused");
+});

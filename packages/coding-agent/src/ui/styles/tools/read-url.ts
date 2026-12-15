@@ -40,7 +40,9 @@ function paintReadUrl(node: UiNode, cx: PaintContext): Block {
 	}
 	const truncated = term.truncated === true;
 	const muted = (text: string): string => theme.fg("muted", text);
-	const metadata = [`${muted("Content-Type:")} ${term.contentType}`, `${muted("Method:")} ${term.method}`];
+	const metadata: string[] = [];
+	if (term.contentType) metadata.push(`${muted("Content-Type:")} ${term.contentType}`);
+	if (term.method) metadata.push(`${muted("Method:")} ${term.method}`);
 	if (term.redirected)
 		metadata.push(`${muted("Final URL:")} ${webLink(cx, theme.fg("mdLinkUrl", term.finalUrl ?? ""), term.finalUrl)}`);
 	const lineCount = term.lineCount ?? 0;
