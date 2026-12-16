@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Antigravity reports a timed quota refusal as a failed request rather than a completed answer.
 - Antigravity URL reads now preserve page text and metadata when available and distinguish a short ACP result from the full page.
 - Antigravity no longer asks twice when a tool search or skill request repeats the same arguments in two formats.
 - Antigravity reuses the active chat without replaying history on every turn, stops cancelled prompts during startup, and no longer silently approves tool requests.

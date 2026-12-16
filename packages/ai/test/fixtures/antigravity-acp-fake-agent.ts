@@ -213,6 +213,31 @@ async function main(): Promise<void> {
 			case "session/prompt": {
 				const sessionId = String(params.sessionId ?? "");
 				promptCount++;
+				if (mode.startsWith("quota")) {
+					if (mode === "quota-work")
+						notify("session/update", {
+							sessionId,
+							update: {
+								sessionUpdate: "tool_call",
+								toolCallId: "work",
+								kind: "edit",
+								title: "Edit",
+								status: "completed",
+							},
+						});
+					for (const text of [
+						"Usage Lim",
+						"it Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 3 hours.",
+						...(mode === "quota-example" ? [" A quoted example."] : []),
+					]) {
+						notify("session/update", {
+							sessionId,
+							update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+						});
+					}
+					respond(id, { stopReason: "end_turn" });
+					break;
+				}
 				if (mode.startsWith("compact")) {
 					if (promptCount === 1) {
 						for (const [used, size] of [

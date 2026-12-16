@@ -16,6 +16,10 @@ The `antigravity` provider drives Google's **official** Antigravity agent throug
 
 omp never reads, proxies, or pools the Google tokens the binary stores, and offers no quota probing — usage comes only from what the agent reports during a turn. `OMP_ANTIGRAVITY_ACP_PATH` points omp at a user-managed `agy_acp_server` binary instead of the managed download.
 
+### Quota resets
+
+If Antigravity rejects a prompt with a timed quota notice before any work, OMP waits until the reported reset and retries the request. Keep the session open. Escape cancels the wait. The wait does not survive process exit. Configured fallbacks and retry limits still apply. Set `retry.waitForUsageReset` explicitly to `false` to enforce the normal delay cap for Antigravity too.
+
 ### Context and compaction
 
 Antigravity owns the live context. OMP uses the agent's reported tokens in use and window size, not the total tokens billed for a turn. Local automatic compaction, including Auto-shake, does not run on this transport. `/compact` asks the connected agent to compact its own session only when it advertises that command. If the agent does not offer it, OMP leaves the transcript alone.

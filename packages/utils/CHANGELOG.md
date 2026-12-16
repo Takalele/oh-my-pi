@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Quota reset delays include all units in durations such as `3 days, 3 hours`.
 - Antigravity child processes no longer inherit unrelated provider credentials from the environment.
 - Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).
 - Compact numbers and byte sizes just under a unit boundary now show the next unit (`1M`, `1.0MB`) instead of `1000K` or `1024.0KB` ([#22587](https://github.com/can1357/oh-my-pi/pull/22587) by [@sarankumar1325](https://github.com/sarankumar1325)).

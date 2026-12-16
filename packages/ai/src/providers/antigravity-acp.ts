@@ -26,6 +26,7 @@ import { editDiffString } from "@oh-my-pi/pi-natives";
 import type { Client, ContentBlock, SessionConfigOption, SessionUpdate, ToolCallUpdate } from "@oh-my-pi/pi-utils/acp";
 import { isRecord, logger, VERSION } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { extractProviderRetryHint } from "../utils/retry-after";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
 	AcpToolHost,
@@ -110,6 +111,7 @@ interface AntigravityAcpSession {
 
 interface AntigravityAcpTurn {
 	state: AntigravityAcpStreamState;
+	quotaCandidate?: string;
 	/** toolCallId → mirrored toolCall block awaiting completion/pairing. */
 	blocks: Map<string, TrackedToolBlock>;
 	/**
@@ -383,6 +385,20 @@ async function runAntigravityAcpTurn(
 		const response = await operation.prompt(prompt);
 		applyUsage(state.output, response.usage);
 		const cancelled = abort?.aborted || response.stopReason === "cancelled";
+		const notice = turn.quotaCandidate?.trim();
+		if (
+			!cancelled &&
+			response.stopReason === "end_turn" &&
+			response.usage == null &&
+			notice &&
+			QUOTA_NOTICE.test(notice) &&
+			(extractProviderRetryHint(model.provider, notice, model.baseUrl) ?? 0) > 0
+		) {
+			state.output.errorMessage = notice;
+			finishStream(state, turn, "error");
+			return;
+		}
+		if (turn.quotaCandidate) emitText(state, turn.quotaCandidate);
 		if (!cancelled && response.stopReason === "end_turn") live.delivered = delivered;
 		finishStream(state, turn, cancelled ? "aborted" : mapStopReason(response.stopReason));
 	} catch (error) {
@@ -398,6 +414,12 @@ async function runAntigravityAcpTurn(
 	}
 }
 
+// The runtime reports a rejected prompt as a successful text-only end_turn.
+// Hold just the possible notice so a retry never replays visible output or tool work.
+const QUOTA_HEADING = "Usage Limit Reached";
+const QUOTA_NOTICE =
+	/^Usage Limit Reached\s+You have reached your current quota for this period\.\s+Your limit will reset in \d+ (?:days?|hours?|minutes?|seconds?)(?:(?:,? | and )\d+ (?:days?|hours?|minutes?|seconds?))*\.?$/;
+
 function createTurn(
 	state: AntigravityAcpStreamState,
 	session: AntigravityAcpSession,
@@ -407,11 +429,36 @@ function createTurn(
 	const pending = new Map<string, ToolFrame>();
 	const turn: AntigravityAcpTurn = {
 		state,
+		quotaCandidate: "",
 		blocks: byId,
 		pendingFrames: pending,
 		retiredEchoIds: new Set(),
 		onToolResult: options.cursorOnToolResult,
 		onUpdate(update) {
+			if (
+				turn.quotaCandidate !== undefined &&
+				update.sessionUpdate === "agent_message_chunk" &&
+				update.content.type === "text"
+			) {
+				const candidate = turn.quotaCandidate + update.content.text;
+				if (
+					candidate.length <= 256 &&
+					(QUOTA_HEADING.startsWith(candidate.trimStart()) || candidate.trimStart().startsWith(QUOTA_HEADING))
+				) {
+					turn.quotaCandidate = candidate;
+					return;
+				}
+			}
+			if (
+				update.sessionUpdate === "agent_message_chunk" ||
+				update.sessionUpdate === "agent_thought_chunk" ||
+				update.sessionUpdate === "tool_call" ||
+				update.sessionUpdate === "tool_call_update" ||
+				update.sessionUpdate === "plan"
+			) {
+				if (turn.quotaCandidate) emitText(state, turn.quotaCandidate);
+				turn.quotaCandidate = undefined;
+			}
 			switch (update.sessionUpdate) {
 				case "agent_message_chunk":
 					if (update.content.type === "text") emitText(state, update.content.text);

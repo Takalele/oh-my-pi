@@ -109,6 +109,7 @@ import {
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
+	cfgRetryWaitForUsageReset,
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -3280,9 +3281,14 @@ export class TurnRecovery {
 		// An out-of-credit account has no reset to wait for. Even when the
 		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
 		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
+		const waitForReset =
+			retrySettings.waitForUsageReset === true ||
+			(currentModel !== undefined &&
+				!this.#host.settings.isConfigured(cfgRetryWaitForUsageReset) &&
+				resolveCatalogPolicy(currentModel).waitForUsageReset === true);
 		const exceedsDelayCap = (waitMs: number): boolean => {
 			const waitForUsageReset =
-				retrySettings.waitForUsageReset === true &&
+				waitForReset &&
 				recordedUsageLimitOutcome !== undefined &&
 				(parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined) &&
 				effectiveUsageLimitWaitMs !== undefined &&

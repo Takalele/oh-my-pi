@@ -59,6 +59,27 @@ function useFakeAgent(mode?: string): void {
 }
 
 describe("antigravity-acp provider", () => {
+	it.each(["quota", "quota-work", "quota-example"])("retries only an isolated quota notice: %s", async mode => {
+		useFakeAgent(mode);
+		const sessions = new Map<string, ProviderSessionState>();
+		try {
+			const stream = streamAntigravityAcp(model, context, { cwd: configDir, providerSessionState: sessions });
+			let visible = "";
+			for await (const event of stream) if (event.type === "text_delta") visible += event.delta;
+			const result = await stream.result();
+			if (mode === "quota") {
+				expect(result.stopReason).toBe("error");
+				expect(result.errorMessage).toContain("3 days, 3 hours");
+				expect(visible).toBe("");
+			} else {
+				expect(result.stopReason).toBe("stop");
+				expect(visible).toContain("Usage Limit Reached");
+			}
+		} finally {
+			for (const session of sessions.values()) session.close();
+		}
+	});
+
 	it("keeps unsolicited context separate from billing and compacts without inheriting chat permissions", async () => {
 		useFakeAgent("compact");
 		const sessions = new Map<string, ProviderSessionState>();

@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { extractRetryHint } from "@oh-my-pi/pi-utils";
 
 it.each([
@@ -23,4 +24,10 @@ it.each([
 	["", undefined],
 ])("parses retry guidance %j as %s ms", (body, ms) => {
 	expect(extractRetryHint(undefined, body)).toBe(ms);
+});
+
+it("waits for the full Antigravity quota reset, including hours after the comma", () => {
+	const message =
+		"Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 3 hours.";
+	expect(extractProviderRetryHint("antigravity", message)).toBe(270_000_000);
 });
