@@ -7,6 +7,8 @@ import { type } from "@oh-my-pi/omptype";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { ThinkingInbandScanner } from "../dialect/thinking";
+import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
 import type { Api, AssistantMessage, Context, Model, StreamFunction, StreamOptions, ToolCall } from "../types";
 import { normalizeSystemPrompts } from "../utils";
@@ -17,7 +19,6 @@ import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, iterateWithIdleTim
 import { notifyProviderResponse } from "../utils/provider-response";
 // Refresh is the sole responsibility of AuthStorage (broker-aware, single-flighted);
 // the stream provider trusts the access token threaded through `options.apiKey`.
-import { StreamMarkupHealing, type StreamMarkupHealingEvent } from "../utils/stream-markup-healing";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import type { Content, FunctionCallingConfigMode, ThinkingConfig } from "./google-shared";
 import {
@@ -33,7 +34,7 @@ import {
 	isThinkingPart,
 	MAX_EMPTY_STREAM_RETRIES,
 	mapGoogleUsage,
-	mapStopReasonString,
+	mapStopReason,
 	mapToolChoice,
 	nextToolCallId,
 	pushToolCallEvents,
@@ -474,7 +475,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			// already within bounds hit the per-image cache and are not decoded.
 			const requestContext =
 				model.compat.maxImageDimension !== undefined || model.compat.maxImagePayloadBytes !== undefined
-					? await prepareAnthropicImageContext(context, model)
+					? (await prepareAnthropicImageContext(context, model)).context
 					: context;
 			let requestBody = buildRequest(model, requestContext, projectId, options);
 			const replacementPayload = await options?.onPayload?.(requestBody, model);
@@ -557,7 +558,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				const textBlocks = new GoogleTextBlocks(output, stream, "verbatim", ensureStarted);
 				const blocks = output.content;
 				const blockIndex = () => blocks.length - 1;
-				const visibleTextHealing = new StreamMarkupHealing({ pattern: "thinking" });
+				const visibleTextHealing = new ThinkingInbandScanner();
 
 				// Reply text passes two holding stages before it reaches `textBlocks`: the
 				// planning-leak buffer (flash models) and markup healing. Anything that ends
@@ -568,22 +569,22 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				let bufferedTextSignature: string | undefined;
 				let strippedPlanningLeak = false;
 
-				const emitHealingEvent = (event: StreamMarkupHealingEvent, thoughtSignature?: string): void => {
+				const emitHealingEvent = (event: InbandScanEvent, thoughtSignature?: string): void => {
 					if (event.type === "text") {
 						if (event.text) textBlocks.appendText(event.text, thoughtSignature);
-					} else if (event.type === "thinking") {
-						if (event.thinking) textBlocks.appendThinking(event.thinking);
+					} else if (event.type === "thinkingDelta") {
+						if (event.delta) textBlocks.appendThinking(event.delta);
 					}
 				};
 
 				const feedVisibleText = (delta: string, thoughtSignature?: string): void => {
-					for (const event of visibleTextHealing.feedEvents(delta)) {
+					for (const event of visibleTextHealing.feed(delta)) {
 						emitHealingEvent(event, thoughtSignature);
 					}
 				};
 
 				const flushVisibleText = (): void => {
-					for (const event of visibleTextHealing.flushEvents()) {
+					for (const event of visibleTextHealing.flush()) {
 						emitHealingEvent(event);
 					}
 				};
@@ -769,7 +770,12 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 
 					if (candidate?.finishReason) {
 						sawFinishReason = true;
-						const mapped = mapStopReasonString(candidate.finishReason);
+						// Cloud Code Assist can send reasons outside the public Gemini enum.
+						const reason = candidate.finishReason;
+						const mapped =
+							reason === "STOP" || reason === "MAX_TOKENS" || reason === "CONTINUATION"
+								? mapStopReason(reason)
+								: "error";
 						// Only let a trailing tool call upgrade benign finishes; error finishes
 						// (SAFETY, MALFORMED_FUNCTION_CALL, ...) must surface even with tool calls present.
 						if ((mapped === "stop" || mapped === "length") && output.content.some(b => b.type === "toolCall")) {

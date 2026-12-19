@@ -440,7 +440,9 @@ export function buildSessionContextView(
 
 	const notices = appendSystemPromptEntries(session, state);
 	if (ownsSessionContext(session.model)) {
-		notices.push("The provider reports total usage only. Categories estimate the local transcript, not live context.");
+		notices.push(
+			"The provider reports total usage only. Categories estimate the local transcript, not live context.",
+		);
 	}
 	appendToolDefinitionEntries(session, state);
 	appendMessageEntries(session, state);

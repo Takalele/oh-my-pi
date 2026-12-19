@@ -84,7 +84,6 @@ export const TERN_LOGOS: readonly string[] = [
 	"devin",
 	"kiro",
 	"cline-pass",
-	"factory-droid",
 	"commandcode",
 	"charm-hyper",
 	"kilo",

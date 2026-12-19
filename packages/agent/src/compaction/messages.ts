@@ -8,8 +8,10 @@ import type {
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { isExcludedFromContext } from "../message-context";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
+import type { IdleCompactionInfo } from "./idle";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
@@ -44,12 +46,6 @@ export interface BranchSummaryMessage {
 	summary: string;
 	fromId: string;
 	timestamp: number;
-}
-
-/** Why an idle compaction ran, for the transcript divider rather than provider replay. */
-export interface IdleCompactionInfo {
-	readonly trigger: "idle-timer" | "cold-resume" | "model-switch";
-	readonly fallbackFrom?: string;
 }
 
 export interface CompactionSummaryMessage {
@@ -338,7 +334,7 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
-		return entry.message;
+		return isExcludedFromContext(entry.message) ? undefined : entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
 		return createCustomMessage(

@@ -64,7 +64,6 @@ const KNOWN_APIS = [
 	"cursor-agent",
 	"gitlab-duo-agent",
 	"devin-agent",
-	"factory-droid-agent",
 	"antigravity-acp",
 	"apple-foundation-models",
 ] as const satisfies readonly KnownApi[];
@@ -108,6 +107,7 @@ export const PROVIDER_CATALOG_NODES: ReadonlySet<string> = new Set([
 	"base-url",
 	"allow-unauthenticated",
 	"automatic-default",
+	"reported-cost",
 	"dynamic-models-authoritative",
 	"skip-cross-provider-reference-fills",
 	"keep-bundled-names",
@@ -150,8 +150,8 @@ function propNumber(node: KdlNodeView, name: string): number | undefined {
 	return prop.value;
 }
 
-function singleBoolean(node: KdlNodeView): boolean {
-	validateProps(node, []);
+function singleBoolean(node: KdlNodeView, props: readonly string[] = []): boolean {
+	validateProps(node, props);
 	if (node.args.length !== 1 || typeof node.args[0] !== "boolean" || node.children) malformed(node);
 	return node.args[0];
 }
@@ -428,9 +428,20 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 				if (provider.automaticDefault !== undefined) malformed(child);
 				provider.automaticDefault = singleBoolean(child);
 				break;
+			case "reported-cost": {
+				if (provider.reportedCost !== undefined) malformed(child);
+				const mode = singleString(child);
+				if (mode !== "total" && mode !== "credits") malformed(child);
+				provider.reportedCost = mode;
+				break;
+			}
 			case "dynamic-models-authoritative":
 				if (provider.dynamicModelsAuthoritative !== undefined) malformed(child);
-				provider.dynamicModelsAuthoritative = singleBoolean(child);
+				provider.dynamicModelsAuthoritative = singleBoolean(child, ["runners"]);
+				if (propBool(child, "runners")) {
+					if (!provider.dynamicModelsAuthoritative) malformed(child);
+					provider.dynamicRunnersAuthoritative = true;
+				}
 				break;
 			case "skip-cross-provider-reference-fills":
 				if (provider.skipCrossProviderReferenceFills !== undefined) malformed(child);

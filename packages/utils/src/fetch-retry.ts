@@ -16,7 +16,8 @@ const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mi
 // OpenCode Go "Resets in 2hr 15min", Devin "reset in 9 hours 45 minutes",
 // Antigravity "Your limit will reset in 3 days, 3 hours."
 const RESET_IN_PATTERN = /\bresets?\s+in\s+(?:~\s*)?/gi;
-const RESET_UNIT_PATTERN = /((?:\d+\.)?\d+|\.\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|ms|m|seconds?|sec|s)(?:\b|(?=\d))/iy;
+const RESET_UNIT_PATTERN =
+	/((?:\d+\.)?\d+|\.\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|ms|m|seconds?|sec|s)(?:\b|(?=\d))/iy;
 const RESET_SEPARATOR_PATTERN = /(?:\s*,\s*|\s+)(?:and\s+)?/iy;
 // "Your limit will reset at 2026-09-01 09:44:51" / "reset at 2026-09-01T09:44:51Z" / "rests until 2026-11-25T14:30:00Z"
 const WILL_RESET_AT_PATTERN =
